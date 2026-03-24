@@ -618,7 +618,7 @@ jobs:
       # ── SLSA provenance attestation ──────────────────────
       - name: Attest build provenance (SLSA L2)
         if: ${{ github.event_name != 'pull_request' }}
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             ${{ inputs.working-directory }}/dist/**
