@@ -156,13 +156,11 @@ jobs:
       checks: write
       pull-requests: read
     with:
-      node-version: "20"
-      run-lint: true
-      run-tests: true
-      upload-coverage: false
-      environment: staging
-    secrets:
-      codecov-token: ${{ secrets.CODECOV_TOKEN }}
+      node-version: "22"
+      enable-lint: true
+      enable-test: true
+      enable-build: false
+    secrets: inherit
 
   # ── Security checks ───────────────────────────────────────────────────────
   security:
@@ -175,12 +173,15 @@ jobs:
       security-events: write
       actions: read
     with:
-      severity-threshold: HIGH
-      fail-on-findings: false
-      scan-dependencies: true
-      scan-code: true
-    secrets:
-      snyk-token: ${{ secrets.SNYK_TOKEN }}
+      enable-codeql: true
+      enable-dependency-review: true
+      enable-secret-scan: true
+      enable-sbom: false
+      enable-slsa: false
+      enable-license-check: true
+      codeql-languages: "javascript,typescript"
+      severity-threshold: "high"
+    secrets: inherit
 
   # ── PR review automation ──────────────────────────────────────────────────
   pr-review:
