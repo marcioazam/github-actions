@@ -494,20 +494,20 @@ jobs:
 
       - name: Generate SLSA provenance for npm tarball
         if: needs.version-bump.outputs.has-npm == 'true' && inputs.enable-npm-publish
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/npm/*.tgz
 
       - name: Generate SLSA provenance for Python distributions
         if: needs.version-bump.outputs.has-python == 'true' && inputs.enable-pypi-publish
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/python/*.whl
             dist/python/*.tar.gz
 
       - name: Generate SLSA provenance for SBOM
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/sbom-cyclonedx.json
@@ -759,7 +759,7 @@ jobs:
 
       - name: Generate SLSA provenance for Docker image
         if: inputs.enable-attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ghcr.io/${{ inputs.docker-image-name }}
           subject-digest: ${{ steps.push.outputs.digest }}

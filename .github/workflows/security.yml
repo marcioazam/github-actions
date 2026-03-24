@@ -409,7 +409,7 @@ jobs:
 
       - name: Attest build provenance (SLSA Level 3)
         id: attest
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ inputs.artifact-name }}
           subject-digest: ${{ inputs.artifact-digest }}
