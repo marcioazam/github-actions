@@ -346,7 +346,7 @@ jobs:
           dependency-snapshot: false
 
       - name: Scan SBOM for vulnerabilities (Grype)
-        uses: anchore/scan-action@v6
+        uses: anchore/scan-action@v7
         id: grype
         with:
           sbom: sbom.cyclonedx.json
