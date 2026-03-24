@@ -719,7 +719,7 @@ jobs:
 
       - name: Run OpenSSF Scorecard
         id: scorecard
-        uses: ossf/scorecard-action@v2.4.0
+        uses: ossf/scorecard-action@v2.4.3
         with:
           results_file: scorecard-results.sarif
           results_format: sarif
