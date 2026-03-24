@@ -412,7 +412,7 @@ jobs:
       # ── Coverage upload (Codecov) ─────────────────────────
       - name: Upload coverage to Codecov
         if: ${{ runner.os == 'Linux' && always() }}
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           directory: ${{ inputs.working-directory }}/coverage
