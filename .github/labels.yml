@@ -1,0 +1,231 @@
+# GitHub label definitions — sync with: npx github-label-sync --access-token $GH_TOKEN --labels .github/labels.yml your-org/your-repo
+# Tool: https://github.com/nicedoc/github-label-sync
+
+# ── Priority ─────────────────────────────────────────────────────────────────
+- name: "P0: critical"
+  color: "b60205"
+  description: "Must be fixed immediately. Production is down or data is at risk."
+
+- name: "P1: high"
+  color: "d93f0b"
+  description: "Urgent issue affecting many users. Fix in current sprint."
+
+- name: "P2: medium"
+  color: "e4e669"
+  description: "Important but not urgent. Schedule within 2 sprints."
+
+- name: "P3: low"
+  color: "0e8a16"
+  description: "Nice-to-have. Address when bandwidth allows."
+
+# ── Type ──────────────────────────────────────────────────────────────────────
+- name: "type: bug"
+  color: "d73a4a"
+  description: "Something is not working as expected."
+
+- name: "type: feature"
+  color: "a2eeef"
+  description: "A new feature or capability."
+
+- name: "type: enhancement"
+  color: "84b6eb"
+  description: "An improvement to an existing feature."
+
+- name: "type: docs"
+  color: "0075ca"
+  description: "Documentation only changes."
+
+- name: "type: refactor"
+  color: "cfd3d7"
+  description: "Code change that neither fixes a bug nor adds a feature."
+
+- name: "type: test"
+  color: "bfd4f2"
+  description: "Adding missing tests or correcting existing tests."
+
+- name: "type: ci"
+  color: "fef2c0"
+  description: "Changes to CI/CD configuration files and scripts."
+
+- name: "type: security"
+  color: "e11d48"
+  description: "Security vulnerability or hardening change."
+
+- name: "type: performance"
+  color: "f9d0c4"
+  description: "A code change that improves performance."
+
+- name: "type: breaking-change"
+  color: "cc317c"
+  description: "Introduces a breaking change to an existing API or contract."
+
+# ── Status ────────────────────────────────────────────────────────────────────
+- name: "status: needs-review"
+  color: "fbca04"
+  description: "Waiting for a code review."
+
+- name: "status: in-progress"
+  color: "0052cc"
+  description: "Work is actively ongoing."
+
+- name: "status: blocked"
+  color: "b60205"
+  description: "Blocked by another issue, PR, or external dependency."
+
+- name: "status: ready-to-merge"
+  color: "0e8a16"
+  description: "Review approved. Waiting for merge."
+
+- name: "status: on-hold"
+  color: "c2e0c6"
+  description: "Work is paused intentionally."
+
+- name: "status: wont-fix"
+  color: "ffffff"
+  description: "This will not be worked on."
+
+- name: "status: duplicate"
+  color: "cfd3d7"
+  description: "This issue or pull request already exists."
+
+- name: "status: invalid"
+  color: "e4e669"
+  description: "This doesn't seem right."
+
+- name: "status: needs-info"
+  color: "d876e3"
+  description: "Further information is requested."
+
+# ── Size ─────────────────────────────────────────────────────────────────────
+- name: "size: XS"
+  color: "3cbf00"
+  description: "Extra-small change: < 10 lines."
+
+- name: "size: S"
+  color: "5d9801"
+  description: "Small change: 10 – 50 lines."
+
+- name: "size: M"
+  color: "7f7203"
+  description: "Medium change: 50 – 200 lines."
+
+- name: "size: L"
+  color: "a14c04"
+  description: "Large change: 200 – 500 lines."
+
+- name: "size: XL"
+  color: "c32605"
+  description: "Extra-large change: > 500 lines. Consider splitting."
+
+# ── Dependencies ──────────────────────────────────────────────────────────────
+- name: "dependencies"
+  color: "0366d6"
+  description: "Pull requests that update a dependency file."
+
+- name: "javascript"
+  color: "f1e05a"
+  description: "JavaScript / TypeScript / Node dependency."
+
+- name: "python"
+  color: "3572A5"
+  description: "Python dependency."
+
+- name: "golang"
+  color: "00add8"
+  description: "Go module dependency."
+
+- name: "rust"
+  color: "dea584"
+  description: "Rust / Cargo dependency."
+
+- name: "java"
+  color: "b07219"
+  description: "Java / Maven / Gradle dependency."
+
+- name: "dotnet"
+  color: "178600"
+  description: ".NET / NuGet dependency."
+
+- name: "php"
+  color: "4f5d95"
+  description: "PHP / Composer dependency."
+
+- name: "docker"
+  color: "384d54"
+  description: "Docker image or Dockerfile change."
+
+- name: "github-actions"
+  color: "2088ff"
+  description: "GitHub Actions workflow or action update."
+
+- name: "renovate"
+  color: "0075ca"
+  description: "Pull request opened by Renovate bot."
+
+- name: "dependabot"
+  color: "0366d6"
+  description: "Pull request opened by Dependabot."
+
+# ── Automation ────────────────────────────────────────────────────────────────
+- name: "auto-merge"
+  color: "0e8a16"
+  description: "Safe to auto-merge once CI passes."
+
+- name: "do-not-merge"
+  color: "b60205"
+  description: "Must NOT be merged yet."
+
+- name: "stale"
+  color: "ededed"
+  description: "No recent activity. Will be closed soon unless updated."
+
+- name: "pinned"
+  color: "0052cc"
+  description: "Pinned issue — will not be marked stale."
+
+# ── Release ───────────────────────────────────────────────────────────────────
+- name: "release"
+  color: "0e8a16"
+  description: "Release-related PR created by Release Please."
+
+- name: "autorelease: pending"
+  color: "ededed"
+  description: "Release PR is open and pending merge."
+
+- name: "autorelease: tagged"
+  color: "0e8a16"
+  description: "Release was tagged and artifacts published."
+
+# ── Area ──────────────────────────────────────────────────────────────────────
+- name: "area: frontend"
+  color: "e0aaff"
+  description: "Relates to frontend / UI."
+
+- name: "area: backend"
+  color: "9d4edd"
+  description: "Relates to backend / API."
+
+- name: "area: infra"
+  color: "5c4033"
+  description: "Relates to infrastructure, Terraform, Helm, K8s."
+
+- name: "area: data"
+  color: "f4a261"
+  description: "Relates to data pipelines, ML, or analytics."
+
+- name: "area: auth"
+  color: "e63946"
+  description: "Relates to authentication or authorization."
+
+- name: "area: observability"
+  color: "457b9d"
+  description: "Relates to logging, metrics, tracing, or alerting."
+
+# ── Feedback ──────────────────────────────────────────────────────────────────
+- name: "good first issue"
+  color: "7057ff"
+  description: "Good for newcomers."
+
+- name: "help wanted"
+  color: "008672"
+  description: "Extra attention is needed."

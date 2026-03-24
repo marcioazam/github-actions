@@ -1,0 +1,182 @@
+name: "Cache Dependencies"
+description: "Universal dependency caching composite action. Auto-detects the ecosystem from lockfiles and configures actions/cache@v4 with proper keys and restore-keys."
+
+inputs:
+  package-manager:
+    description: "Override auto-detection: npm, pnpm, yarn, bun, pip, uv, poetry, pipenv, go, cargo, maven, gradle. Leave empty to auto-detect."
+    required: false
+    default: ""
+  working-directory:
+    description: "Directory to search for lockfiles."
+    required: false
+    default: "."
+  cache-key-prefix:
+    description: "Optional prefix prepended to the cache key (e.g. a version or branch name)."
+    required: false
+    default: ""
+
+outputs:
+  cache-hit:
+    description: "Whether an exact cache match was found (true/false)."
+    value: ${{ steps.cache.outputs.cache-hit }}
+  cache-key:
+    description: "The primary cache key that was used."
+    value: ${{ steps.resolve.outputs.cache-key }}
+
+runs:
+  using: "composite"
+  steps:
+    # -----------------------------------------------------------------------
+    # 1. Detect ecosystem from lockfiles and resolve all cache parameters.
+    # -----------------------------------------------------------------------
+    - name: Resolve cache parameters
+      id: resolve
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        PM="${{ inputs.package-manager }}"
+        PREFIX="${{ inputs.cache-key-prefix }}"
+        WD="${{ inputs.working-directory }}"
+
+        # ----- Auto-detect package manager from lockfiles -----
+        if [ -z "$PM" ]; then
+          if [ -f "bun.lockb" ] || [ -f "bun.lock" ]; then
+            PM="bun"
+          elif [ -f "pnpm-lock.yaml" ]; then
+            PM="pnpm"
+          elif [ -f "yarn.lock" ]; then
+            PM="yarn"
+          elif [ -f "package-lock.json" ]; then
+            PM="npm"
+          elif [ -f "uv.lock" ]; then
+            PM="uv"
+          elif [ -f "poetry.lock" ]; then
+            PM="poetry"
+          elif [ -f "Pipfile.lock" ]; then
+            PM="pipenv"
+          elif [ -f "requirements.txt" ]; then
+            PM="pip"
+          elif [ -f "go.sum" ]; then
+            PM="go"
+          elif [ -f "Cargo.lock" ]; then
+            PM="cargo"
+          elif [ -f "pom.xml" ]; then
+            PM="maven"
+          elif [ -f "build.gradle" ] || [ -f "build.gradle.kts" ]; then
+            PM="gradle"
+          else
+            echo "::warning::No recognized lockfile found in $WD — skipping cache."
+            echo "package-manager=none" >> "$GITHUB_OUTPUT"
+            echo "cache-path=none"      >> "$GITHUB_OUTPUT"
+            echo "cache-key=none"       >> "$GITHUB_OUTPUT"
+            echo "restore-keys="        >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+
+        echo "Detected package manager: $PM"
+
+        # ----- Determine cache path and lockfile for hashing -----
+        case "$PM" in
+          npm)
+            CACHE_PATH="$HOME/.npm"
+            LOCK_FILE="$WD/package-lock.json"
+            ;;
+          pnpm)
+            CACHE_PATH=$(pnpm store path 2>/dev/null || echo "$HOME/.local/share/pnpm/store")
+            LOCK_FILE="$WD/pnpm-lock.yaml"
+            ;;
+          yarn)
+            CACHE_PATH=$(yarn cache dir 2>/dev/null || echo "$HOME/.yarn/cache")
+            LOCK_FILE="$WD/yarn.lock"
+            ;;
+          bun)
+            CACHE_PATH="$HOME/.bun/install/cache"
+            LOCK_FILE="$WD/bun.lock*"
+            ;;
+          pip)
+            CACHE_PATH="$HOME/.cache/pip"
+            LOCK_FILE="$WD/requirements*.txt"
+            ;;
+          uv)
+            CACHE_PATH="$HOME/.cache/uv"
+            LOCK_FILE="$WD/uv.lock"
+            ;;
+          poetry)
+            CACHE_PATH="$HOME/.cache/pypoetry"
+            LOCK_FILE="$WD/poetry.lock"
+            ;;
+          pipenv)
+            CACHE_PATH="$HOME/.local/share/virtualenvs"
+            LOCK_FILE="$WD/Pipfile.lock"
+            ;;
+          go)
+            CACHE_PATH="$HOME/go/pkg/mod"
+            LOCK_FILE="$WD/go.sum"
+            ;;
+          cargo)
+            CACHE_PATH="$HOME/.cargo/registry"
+            LOCK_FILE="$WD/Cargo.lock"
+            ;;
+          maven)
+            CACHE_PATH="$HOME/.m2/repository"
+            LOCK_FILE="$WD/pom.xml"
+            ;;
+          gradle)
+            CACHE_PATH="$HOME/.gradle/caches"
+            LOCK_FILE="$WD/build.gradle*"
+            ;;
+          *)
+            echo "::error::Unsupported package manager: $PM"
+            exit 1
+            ;;
+        esac
+
+        # ----- Build the cache key -----
+        # Hash pattern: <prefix->os-pm-<lockfile-hash>
+        # Use a glob-safe hash; fall back to date if lockfile doesn't exist.
+        LOCK_HASH=$(find . -name "$(basename "$LOCK_FILE")" 2>/dev/null | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 || date +%Y-%m-%d)
+
+        KEY_PARTS="${{ runner.os }}-${PM}"
+        [ -n "$PREFIX" ] && KEY_PARTS="${PREFIX}-${KEY_PARTS}"
+        CACHE_KEY="${KEY_PARTS}-${LOCK_HASH}"
+        RESTORE_KEYS="${KEY_PARTS}-"
+
+        echo "package-manager=$PM"    >> "$GITHUB_OUTPUT"
+        echo "cache-path=$CACHE_PATH" >> "$GITHUB_OUTPUT"
+        echo "cache-key=$CACHE_KEY"   >> "$GITHUB_OUTPUT"
+        echo "restore-keys=$RESTORE_KEYS" >> "$GITHUB_OUTPUT"
+
+        echo "Cache path : $CACHE_PATH"
+        echo "Cache key  : $CACHE_KEY"
+
+    # -----------------------------------------------------------------------
+    # 2. Restore (or save) cache via actions/cache@v4.
+    #    Skip entirely when no lockfile was detected (package-manager == none).
+    # -----------------------------------------------------------------------
+    - name: Cache dependencies
+      id: cache
+      if: steps.resolve.outputs.package-manager != 'none'
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.resolve.outputs.cache-path }}
+        key: ${{ steps.resolve.outputs.cache-key }}
+        restore-keys: ${{ steps.resolve.outputs.restore-keys }}
+
+    # -----------------------------------------------------------------------
+    # 3. Emit summary.
+    # -----------------------------------------------------------------------
+    - name: Cache summary
+      if: steps.resolve.outputs.package-manager != 'none'
+      shell: bash
+      run: |
+        HIT="${{ steps.cache.outputs.cache-hit }}"
+        STATUS="Miss (will populate after job)"
+        [ "$HIT" = "true" ] && STATUS="Hit (restored from cache)"
+        echo "### Dependency Cache" >> "$GITHUB_STEP_SUMMARY"
+        echo "" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+        echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Package Manager | \`${{ steps.resolve.outputs.package-manager }}\` |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Cache Key | \`${{ steps.resolve.outputs.cache-key }}\` |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Status | $STATUS |" >> "$GITHUB_STEP_SUMMARY"

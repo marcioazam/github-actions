@@ -1,0 +1,119 @@
+name: Feature Request
+description: Suggest a new feature or enhancement for this project
+title: "[Feature]: "
+labels: ["enhancement", "needs-triage"]
+assignees: []
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for suggesting a new feature! Please fill out the form below as thoroughly as possible. Feature requests with clear problem statements and acceptance criteria are prioritized faster.
+
+  - type: textarea
+    id: problem-statement
+    attributes:
+      label: Problem Statement
+      description: |
+        Is your feature request related to a problem? Describe it clearly.
+        A good problem statement focuses on the "why" — what pain point or gap does this address?
+      placeholder: |
+        As a developer using this action, I find it frustrating when...
+        Currently, the only way to achieve X is to..., which is cumbersome because...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed-solution
+    attributes:
+      label: Proposed Solution
+      description: |
+        Describe the solution you'd like. Be as specific as possible.
+        Include expected inputs, outputs, configuration, and behavior.
+      placeholder: |
+        I would like the action to support a new `cache-key` input that...
+        The action should output a `cache-hit` boolean that indicates...
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: |
+        Describe any alternative solutions or features you've considered.
+        Explain why those alternatives don't fully address the problem.
+      placeholder: |
+        - Using a separate caching action: works but requires duplicating config across workflows
+        - Workaround via a shell script: possible but error-prone and not portable across OSes
+    validations:
+      required: true
+
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Priority
+      description: How important is this feature to you and your team?
+      options:
+        - "Critical - Blocking production use"
+        - "High - Significantly impacts workflow efficiency"
+        - "Medium - Would meaningfully improve the experience"
+        - "Low - Nice to have, minor improvement"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      description: Which area of the project does this feature relate to?
+      options:
+        - "Core Action Functionality"
+        - "Inputs / Outputs"
+        - "Authentication / Permissions"
+        - "Performance / Caching"
+        - "Logging / Observability"
+        - "Error Handling / Reliability"
+        - "Documentation"
+        - "CI/CD Integration"
+        - "Security"
+        - "Developer Experience"
+        - "Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance Criteria
+      description: |
+        Define what "done" looks like for this feature. Use a checklist format.
+        Clear acceptance criteria help maintainers scope, implement, and verify the feature.
+      placeholder: |
+        - [ ] The action accepts a new `timeout-minutes` input (integer, default: 10)
+        - [ ] If the action exceeds the timeout, it exits with a non-zero code and a descriptive error message
+        - [ ] The timeout is configurable per-step in the workflow YAML
+        - [ ] The feature is documented in README.md with an example
+        - [ ] Unit tests cover the timeout logic
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional Context
+      description: |
+        Add any other context, mockups, or examples about the feature request here.
+        Links to similar features in other tools are welcome.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I have searched the existing issues and this is not a duplicate.
+          required: true
+        - label: I have considered whether this could be achieved with existing functionality.
+          required: true

@@ -1,0 +1,128 @@
+# EditorConfig — https://editorconfig.org
+# Ensures consistent coding styles across editors and IDEs.
+
+root = true
+
+# =============================================================================
+# DEFAULT: all files
+# =============================================================================
+[*]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 2
+tab_width = 2
+trim_trailing_whitespace = true
+insert_final_newline = true
+max_line_length = 120
+
+# =============================================================================
+# MARKUP / DATA FORMATS
+# =============================================================================
+[*.{html,htm,xml,svg,xhtml}]
+indent_size = 2
+
+[*.{json,jsonc,json5}]
+indent_size = 2
+
+[*.{yml,yaml}]
+indent_size = 2
+
+[*.toml]
+indent_size = 2
+
+[*.{md,mdx}]
+trim_trailing_whitespace = false
+max_line_length = off
+
+[*.rst]
+indent_size = 3
+
+# =============================================================================
+# SCRIPTING LANGUAGES
+# =============================================================================
+[*.{js,mjs,cjs,jsx}]
+indent_size = 2
+
+[*.{ts,tsx,mts,cts}]
+indent_size = 2
+
+[*.{py,pyi}]
+indent_size = 4
+max_line_length = 88
+
+[*.rb]
+indent_size = 2
+
+[*.{sh,bash,zsh,ksh}]
+indent_size = 2
+end_of_line = lf
+
+[*.ps1]
+indent_size = 4
+end_of_line = crlf
+
+# =============================================================================
+# COMPILED LANGUAGES
+# =============================================================================
+[*.go]
+indent_style = tab
+indent_size = 4
+
+[*.{java,kt,kts,groovy,gradle}]
+indent_size = 4
+
+[*.{cs,vb,fs,fsx,fsi}]
+indent_size = 4
+
+[*.rs]
+indent_size = 4
+max_line_length = 100
+
+[*.{c,h,cpp,cc,cxx,hpp,hxx}]
+indent_size = 4
+
+[*.swift]
+indent_size = 4
+
+# =============================================================================
+# CONFIGURATION & INFRASTRUCTURE
+# =============================================================================
+[*.{tf,tfvars}]
+indent_size = 2
+
+[Dockerfile]
+indent_size = 2
+
+[*.{conf,cfg,ini}]
+indent_size = 2
+
+[*.properties]
+indent_size = 2
+
+# =============================================================================
+# MAKEFILE (must use tabs)
+# =============================================================================
+[Makefile]
+indent_style = tab
+indent_size = 4
+
+[*.mk]
+indent_style = tab
+indent_size = 4
+
+# =============================================================================
+# VERSION CONTROL & PATCHES
+# =============================================================================
+[*.patch]
+trim_trailing_whitespace = false
+
+[*.diff]
+trim_trailing_whitespace = false
+
+# =============================================================================
+# LOCK FILES — formatting managed by package managers, not editors
+# =============================================================================
+[{package-lock.json,yarn.lock,pnpm-lock.yaml,Cargo.lock,poetry.lock,uv.lock}]
+trim_trailing_whitespace = false
+insert_final_newline = true

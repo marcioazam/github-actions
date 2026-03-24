@@ -1,0 +1,260 @@
+// Renovate configuration — see https://docs.renovatebot.com/configuration-options/
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+
+  // ── Base presets ────────────────────────────────────────────────────────────
+  extends: [
+    "config:recommended",
+    "docker:enableMajor",
+    "group:recommended",
+    ":pinVersions",
+    ":separatePatchReleases",
+    ":dependencyDashboard",
+    "helpers:pinGitHubActionDigests",
+  ],
+
+  // ── Dashboard ────────────────────────────────────────────────────────────────
+  dependencyDashboard: true,
+  dependencyDashboardTitle: "Dependency Dashboard",
+  dependencyDashboardLabels: ["dependencies", "renovate"],
+
+  // ── Schedule ─────────────────────────────────────────────────────────────────
+  // Run before 6 AM on weekdays (UTC) to keep PRs out of business hours
+  schedule: ["before 6am on weekdays"],
+  timezone: "UTC",
+
+  // ── PR limits ────────────────────────────────────────────────────────────────
+  prConcurrentLimit: 10,
+  branchConcurrentLimit: 2,
+  prHourlyLimit: 4,
+
+  // ── Commit messages (Conventional Commits) ────────────────────────────────────
+  commitMessagePrefix: "chore(deps):",
+  semanticCommits: "enabled",
+  semanticCommitType: "chore",
+  semanticCommitScope: "deps",
+
+  // ── PR settings ──────────────────────────────────────────────────────────────
+  assignees: ["your-bot-account"],
+  reviewers: ["your-org/platform-team"],
+  labels: ["dependencies", "renovate"],
+  addLabels: ["renovate"],
+
+  // ── Rebase / merge strategy ──────────────────────────────────────────────────
+  rebaseWhen: "conflicted",
+  platformAutomerge: true,
+
+  // ── Lock-file maintenance ─────────────────────────────────────────────────────
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["before 4am on monday"],
+    commitMessageAction: "refresh",
+    prBodyDefinedVariables: {
+      lockFileMaintenanceDescription: "This PR updates lock files to the latest available versions.",
+    },
+  },
+
+  // ── Vulnerability alerts ──────────────────────────────────────────────────────
+  vulnerabilityAlerts: {
+    enabled: true,
+    labels: ["security", "dependencies"],
+    assignees: ["your-org/security-team"],
+    schedule: ["at any time"],
+    prCreation: "immediate",
+  },
+
+  // ── Package rules ─────────────────────────────────────────────────────────────
+  packageRules: [
+    // Auto-merge patch updates on all ecosystems after CI passes
+    {
+      matchUpdateTypes: ["patch"],
+      automerge: true,
+      automergeType: "pr",
+      automergeStrategy: "squash",
+      platformAutomerge: true,
+    },
+    // Auto-merge minor updates for dev dependencies
+    {
+      matchDepTypes: ["devDependencies"],
+      matchUpdateTypes: ["minor", "patch"],
+      automerge: true,
+      automergeType: "pr",
+      automergeStrategy: "squash",
+    },
+    // Auto-merge minor updates for peer dependencies
+    {
+      matchDepTypes: ["peerDependencies"],
+      matchUpdateTypes: ["minor", "patch"],
+      automerge: true,
+      automergeType: "pr",
+      automergeStrategy: "squash",
+    },
+    // Group all non-major npm dev dependencies
+    {
+      matchManagers: ["npm"],
+      matchDepTypes: ["devDependencies"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "npm dev dependencies (non-major)",
+      labels: ["dependencies", "javascript", "dev"],
+    },
+    // Group TypeScript ESLint
+    {
+      matchManagers: ["npm"],
+      matchPackageNames: ["/^@typescript-eslint\\//"],
+      groupName: "TypeScript ESLint",
+      labels: ["dependencies", "javascript", "lint"],
+    },
+    // Group Testing Library
+    {
+      matchManagers: ["npm"],
+      matchPackageNames: ["/^@testing-library\\//"],
+      groupName: "Testing Library",
+      labels: ["dependencies", "javascript", "testing"],
+    },
+    // Group React ecosystem
+    {
+      matchManagers: ["npm"],
+      matchPackageNames: ["react", "react-dom", "@types/react", "@types/react-dom"],
+      groupName: "React ecosystem",
+      labels: ["dependencies", "javascript", "react"],
+    },
+    // Group build tools (non-major)
+    {
+      matchManagers: ["npm"],
+      matchPackageNames: ["/^(vite|esbuild|rollup|webpack|turbo|@vitejs)/"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "Build tools",
+      labels: ["dependencies", "javascript", "build"],
+    },
+    // Group AWS SDK v2 (Python)
+    {
+      matchManagers: ["pip_requirements", "pipenv", "poetry"],
+      matchPackageNames: ["/^(boto3|botocore|aioboto3)/"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "AWS SDK Python",
+      labels: ["dependencies", "python"],
+    },
+    // Group AWS SDK Go
+    {
+      matchManagers: ["gomod"],
+      matchPackageNames: ["/^github\\.com\\/aws\\/aws-sdk-go-v2/"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "AWS SDK Go",
+      labels: ["dependencies", "golang"],
+    },
+    // Group GitHub Actions (pin to digest + auto-merge patch)
+    {
+      matchManagers: ["github-actions"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "GitHub Actions (non-major)",
+      automerge: true,
+      labels: ["dependencies", "github-actions", "ci"],
+    },
+    // Pin GitHub Actions to digest for supply-chain security
+    {
+      matchManagers: ["github-actions"],
+      pinDigests: true,
+    },
+    // Docker base images — require manual review for major
+    {
+      matchManagers: ["dockerfile", "docker-compose"],
+      matchUpdateTypes: ["major"],
+      automerge: false,
+      labels: ["dependencies", "docker", "breaking-change"],
+      assignees: ["your-org/platform-team"],
+    },
+    {
+      matchManagers: ["dockerfile", "docker-compose"],
+      matchUpdateTypes: ["minor", "patch"],
+      automerge: true,
+      groupName: "Docker base images (non-major)",
+      labels: ["dependencies", "docker"],
+    },
+    // Spring Boot — group minor/patch, manual major
+    {
+      matchManagers: ["maven", "gradle"],
+      matchPackageNames: ["/^org\\.springframework\\.boot/"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "Spring Boot",
+      automerge: false,
+      labels: ["dependencies", "java", "spring"],
+    },
+    // Require manual review for all major updates
+    {
+      matchUpdateTypes: ["major"],
+      automerge: false,
+      labels: ["dependencies", "breaking-change"],
+      prPriority: 5,
+    },
+    // Disable Renovate for known-unstable packages
+    {
+      matchPackageNames: [
+        "node",       // managed via nvm/.nvmrc
+        "python",     // managed via pyenv/.python-version
+      ],
+      enabled: false,
+    },
+  ],
+
+  // ── Custom managers ───────────────────────────────────────────────────────────
+  customManagers: [
+    // Dockerfile ARG versions (e.g. ARG NODE_VERSION=20.11.0)
+    {
+      customType: "regex",
+      fileMatch: ["(^|/)Dockerfile[^/]*$"],
+      matchStrings: [
+        "ARG (?<depName>[A-Z_]+)_VERSION=(?<currentValue>[\\d.]+)",
+      ],
+      depNameTemplate: "{{depName}}",
+      datasourceTemplate: "docker",
+    },
+    // docker-compose image tags with explicit comments
+    // e.g.   image: postgres:15.6  # renovate: datasource=docker
+    {
+      customType: "regex",
+      fileMatch: ["(^|/)docker-compose[^/]*\\.ya?ml$"],
+      matchStrings: [
+        "image:\\s+(?<depName>[^:]+):(?<currentValue>[^\\s#]+)\\s*#\\s*renovate:\\s*datasource=(?<datasource>[^\\s]+)",
+      ],
+    },
+    // GitHub Actions version pins in custom scripts
+    // e.g.  # renovate: datasource=github-releases depName=cli/cli
+    {
+      customType: "regex",
+      fileMatch: ["\\.sh$", "Makefile"],
+      matchStrings: [
+        "# renovate: datasource=(?<datasource>[^\\s]+) depName=(?<depName>[^\\s]+)\\n.*?=(?<currentValue>[\\d.]+)",
+      ],
+    },
+    // Terraform provider versions in .tf files
+    {
+      customType: "regex",
+      fileMatch: ["\\.tf$"],
+      matchStrings: [
+        "version\\s*=\\s*\"[~>=!<]*\\s*(?<currentValue>[\\d.]+)\"\\s*#\\s*renovate:\\s*depName=(?<depName>[^\\s]+)",
+      ],
+      datasourceTemplate: "terraform-provider",
+    },
+    // Helm chart versions in helmfile.yaml / Chart.yaml
+    {
+      customType: "regex",
+      fileMatch: ["helmfile\\.ya?ml$", "Chart\\.ya?ml$"],
+      matchStrings: [
+        "version:\\s*(?<currentValue>[\\d.]+)\\s*#\\s*renovate:\\s*depName=(?<depName>[^\\s]+)\\s+chart=(?<packageName>[^\\s]+)",
+      ],
+      datasourceTemplate: "helm",
+    },
+  ],
+
+  // ── Ignore rules ──────────────────────────────────────────────────────────────
+  ignoreDeps: [
+    // Internal monorepo packages — never auto-update
+  ],
+  ignorePaths: [
+    "**/node_modules/**",
+    "**/.venv/**",
+    "**/vendor/**",
+    "**/dist/**",
+    "**/build/**",
+  ],
+}

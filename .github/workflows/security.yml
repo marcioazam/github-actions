@@ -1,0 +1,829 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Reusable Security Workflow — State-of-the-Art 2026
+# Covers: CodeQL · Dependency Review · Secret Scanning · SBOM · SLSA ·
+#         Container Scan · License Compliance · OpenSSF Scorecard
+# ─────────────────────────────────────────────────────────────────────────────
+name: Security
+
+on:
+  workflow_call:
+    inputs:
+      # ── Feature flags ────────────────────────────────────────────────────────
+      enable-codeql:
+        description: "Run CodeQL static analysis"
+        type: boolean
+        default: true
+        required: false
+      enable-dependency-review:
+        description: "Run dependency review (PRs only)"
+        type: boolean
+        default: true
+        required: false
+      enable-secret-scan:
+        description: "Run TruffleHog + Gitleaks secret scanning"
+        type: boolean
+        default: true
+        required: false
+      enable-sbom:
+        description: "Generate CycloneDX SBOM and upload as artifact"
+        type: boolean
+        default: true
+        required: false
+      enable-slsa:
+        description: "Generate SLSA build provenance attestation"
+        type: boolean
+        default: true
+        required: false
+      enable-container-scan:
+        description: "Run Trivy container image scan"
+        type: boolean
+        default: false
+        required: false
+      enable-license-check:
+        description: "Run license compliance audit"
+        type: boolean
+        default: true
+        required: false
+      # ── Configuration ────────────────────────────────────────────────────────
+      codeql-languages:
+        description: "Comma-separated CodeQL language list (e.g. 'javascript,python')"
+        type: string
+        default: "javascript,typescript"
+        required: false
+      severity-threshold:
+        description: "Minimum severity to fail the build: critical | high | medium | low"
+        type: string
+        default: "high"
+        required: false
+      container-image:
+        description: "Container image reference to scan (e.g. 'ghcr.io/org/repo:sha')"
+        type: string
+        default: ""
+        required: false
+      artifact-name:
+        description: "Name of the build artifact for SLSA attestation"
+        type: string
+        default: ""
+        required: false
+      artifact-digest:
+        description: "SHA-256 digest of the build artifact for SLSA attestation (sha256:...)"
+        type: string
+        default: ""
+        required: false
+      scorecard-publish:
+        description: "Publish OpenSSF Scorecard results to dashboard"
+        type: boolean
+        default: false
+        required: false
+    secrets:
+      inherit: true
+
+# Minimal top-level permissions — each job overrides to its own minimum
+permissions: {}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 1 — CodeQL Static Analysis
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+  codeql-analysis:
+    name: CodeQL Analysis
+    if: inputs.enable-codeql == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(format('["{0}"]', join(fromJSON(format('"{0}"', inputs.codeql-languages)), '","'))) }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: false
+          allowed-endpoints: >
+            api.github.com:443
+            uploads.github.com:443
+            objects.githubusercontent.com:443
+            github.com:443
+            *.actions.githubusercontent.com:443
+            codeql.github.com:443
+            pkg-containers.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-and-quality
+          config: |
+            paths-ignore:
+              - "node_modules"
+              - "vendor"
+              - "dist"
+              - "build"
+              - "**/*.min.js"
+              - "**/*.min.css"
+
+      - name: Autobuild (compiled languages)
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Run CodeQL analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"
+          output: codeql-results-${{ matrix.language }}
+          upload: failure-only
+
+      - name: Upload SARIF results to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: codeql-results-${{ matrix.language }}
+          category: "codeql-${{ matrix.language }}"
+
+      - name: Generate job summary
+        if: always()
+        run: |
+          echo "## CodeQL Analysis — ${{ matrix.language }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Language | \`${{ matrix.language }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Queries | security-and-quality |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status | ${{ job.status }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Results | [Security tab](https://github.com/${{ github.repository }}/security/code-scanning) |" >> "$GITHUB_STEP_SUMMARY"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 2 — Dependency Review (PRs only)
+  # ─────────────────────────────────────────────────────────────────────────────
+  dependency-review:
+    name: Dependency Review
+    if: inputs.enable-dependency-review == true && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.actions.githubusercontent.com:443
+            registry.npmjs.org:443
+            pypi.org:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run dependency review
+        id: dep-review
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: ${{ inputs.severity-threshold }}
+          fail-on-scopes: runtime
+          deny-licenses: AGPL-3.0, GPL-2.0, GPL-3.0, LGPL-2.0, LGPL-2.1, LGPL-3.0
+          comment-summary-in-pr: always
+          config-file: ".github/dependency-review-config.yml"
+        continue-on-error: false
+
+      - name: Generate job summary
+        if: always()
+        run: |
+          echo "## Dependency Review" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Fail-on severity | \`${{ inputs.severity-threshold }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Denied licenses | AGPL-3.0, GPL-2.0, GPL-3.0, LGPL-* |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status | ${{ job.status }} |" >> "$GITHUB_STEP_SUMMARY"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 3 — Secret Scanning (TruffleHog + Gitleaks)
+  # ─────────────────────────────────────────────────────────────────────────────
+  secret-scanning:
+    name: Secret Scanning
+    if: inputs.enable-secret-scan == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.actions.githubusercontent.com:443
+            ghcr.io:443
+            objects.githubusercontent.com:443
+
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # ── TruffleHog ──────────────────────────────────────────────────────────
+      - name: Run TruffleHog (filesystem scan)
+        id: trufflehog
+        uses: trufflesecurity/trufflehog@v3.88.0
+        with:
+          path: .
+          base: ${{ github.event.repository.default_branch }}
+          head: HEAD
+          extra_args: >-
+            --results=verified,unverified
+            --no-update
+            --json
+            --concurrency=4
+        continue-on-error: true
+
+      # ── Gitleaks ────────────────────────────────────────────────────────────
+      - name: Run Gitleaks
+        id: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_ENABLE_COMMENTS: "true"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "true"
+          GITLEAKS_ENABLE_SUMMARY: "true"
+        continue-on-error: true
+
+      # ── Evaluate combined results ────────────────────────────────────────────
+      - name: Evaluate secret scan results
+        if: always()
+        run: |
+          TRUFFLEHOG_STATUS="${{ steps.trufflehog.outcome }}"
+          GITLEAKS_STATUS="${{ steps.gitleaks.outcome }}"
+
+          echo "## Secret Scanning Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Scanner | Status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---------|--------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| TruffleHog v3 | $TRUFFLEHOG_STATUS |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Gitleaks | $GITLEAKS_STATUS |" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$TRUFFLEHOG_STATUS" == "failure" ]] || [[ "$GITLEAKS_STATUS" == "failure" ]]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> **Secrets detected.** Rotate any exposed credentials immediately." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Secret scanning detected exposed credentials. See job logs for details."
+            exit 1
+          fi
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 4 — SBOM Generation (CycloneDX via Anchore Syft)
+  # ─────────────────────────────────────────────────────────────────────────────
+  sbom-generation:
+    name: SBOM Generation
+    if: inputs.enable-sbom == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.actions.githubusercontent.com:443
+            ghcr.io:443
+            objects.githubusercontent.com:443
+            anchore.io:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Generate SBOM (CycloneDX JSON)
+        id: sbom
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom.cyclonedx.json
+          upload-artifact: true
+          upload-artifact-retention: 90
+          artifact-name: sbom-cyclonedx-${{ github.sha }}.json
+          dependency-snapshot: true
+
+      - name: Generate SBOM (SPDX JSON — CISA mandate)
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: true
+          upload-artifact-retention: 90
+          artifact-name: sbom-spdx-${{ github.sha }}.json
+          dependency-snapshot: false
+
+      - name: Scan SBOM for vulnerabilities (Grype)
+        uses: anchore/scan-action@v6
+        id: grype
+        with:
+          sbom: sbom.cyclonedx.json
+          fail-build: true
+          severity-cutoff: ${{ inputs.severity-threshold }}
+          output-format: sarif
+          output-file: grype-results.sarif
+        continue-on-error: true
+
+      - name: Upload Grype SARIF to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always() && steps.grype.outcome != 'skipped'
+        with:
+          sarif_file: grype-results.sarif
+          category: "grype-sbom"
+
+      - name: Generate job summary
+        if: always()
+        run: |
+          echo "## SBOM Generation" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Format | Artifact |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|--------|----------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| CycloneDX JSON | \`sbom-cyclonedx-${{ github.sha }}.json\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| SPDX JSON | \`sbom-spdx-${{ github.sha }}.json\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Artifacts retained for **90 days**." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Grype Vulnerability Scan | Status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|--------------------------|--------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Result | ${{ steps.grype.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Severity threshold | \`${{ inputs.severity-threshold }}\` |" >> "$GITHUB_STEP_SUMMARY"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 5 — SLSA Provenance Attestation (GitHub-native)
+  # ─────────────────────────────────────────────────────────────────────────────
+  slsa-provenance:
+    name: SLSA Provenance
+    if: inputs.enable-slsa == true && inputs.artifact-digest != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: write
+      attestations: write
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.actions.githubusercontent.com:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+            *.sigstore.dev:443
+
+      - name: Attest build provenance (SLSA Level 3)
+        id: attest
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ inputs.artifact-name }}
+          subject-digest: ${{ inputs.artifact-digest }}
+          push-to-registry: false
+
+      - name: Verify attestation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Bundle path: ${{ steps.attest.outputs.bundle-path }}"
+          if [[ -f "${{ steps.attest.outputs.bundle-path }}" ]]; then
+            echo "Attestation bundle generated successfully."
+            jq -r '.dsseEnvelope.payload | @base64d | fromjson | .predicate.buildDefinition.buildType' \
+              "${{ steps.attest.outputs.bundle-path }}" || true
+          fi
+
+      - name: Upload attestation bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: slsa-attestation-${{ github.sha }}
+          path: ${{ steps.attest.outputs.bundle-path }}
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Generate job summary
+        if: always()
+        run: |
+          echo "## SLSA Provenance Attestation" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| SLSA Level | 3 (GitHub-native) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Artifact | \`${{ inputs.artifact-name }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Digest | \`${{ inputs.artifact-digest }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Bundle artifact | \`slsa-attestation-${{ github.sha }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status | ${{ job.status }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Verify attestation:" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`bash" >> "$GITHUB_STEP_SUMMARY"
+          echo "gh attestation verify <artifact> --owner ${{ github.repository_owner }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 6 — Container Image Scan (Trivy)
+  # ─────────────────────────────────────────────────────────────────────────────
+  container-scan:
+    name: Container Image Scan
+    if: inputs.enable-container-scan == true && inputs.container-image != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+      packages: read
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.actions.githubusercontent.com:443
+            ghcr.io:443
+            registry-1.docker.io:443
+            auth.docker.io:443
+            production.cloudflare.docker.com:443
+            *.amazonaws.com:443
+            trivy.dev:443
+            ghcr.io:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Log in to container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run Trivy — vulnerability scan (SARIF)
+        id: trivy-vuln
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ inputs.container-image }}
+          format: sarif
+          output: trivy-vuln.sarif
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: false
+          vuln-type: os,library
+          scanners: vuln,secret,misconfig
+          exit-code: "1"
+          timeout: "20m"
+        continue-on-error: true
+
+      - name: Run Trivy — table output for summary
+        id: trivy-table
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ inputs.container-image }}
+          format: table
+          severity: ${{ inputs.severity-threshold == 'critical' && 'CRITICAL' || inputs.severity-threshold == 'high' && 'CRITICAL,HIGH' || inputs.severity-threshold == 'medium' && 'CRITICAL,HIGH,MEDIUM' || 'CRITICAL,HIGH,MEDIUM,LOW' }}
+          ignore-unfixed: true
+          vuln-type: os,library
+          scanners: vuln
+          exit-code: "0"
+        continue-on-error: true
+
+      - name: Upload Trivy SARIF to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always() && steps.trivy-vuln.outcome != 'skipped'
+        with:
+          sarif_file: trivy-vuln.sarif
+          category: "trivy-container"
+
+      - name: Upload Trivy SARIF as artifact
+        uses: actions/upload-artifact@v4
+        if: always() && steps.trivy-vuln.outcome != 'skipped'
+        with:
+          name: trivy-sarif-${{ github.sha }}
+          path: trivy-vuln.sarif
+          retention-days: 30
+
+      - name: Evaluate container scan result
+        if: always()
+        run: |
+          echo "## Container Image Scan — Trivy" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Image | \`${{ inputs.container-image }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Scanners | vuln, secret, misconfig |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Severity threshold | \`${{ inputs.severity-threshold }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Scan status | ${{ steps.trivy-vuln.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Results | [Security tab](https://github.com/${{ github.repository }}/security/code-scanning) |" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "${{ steps.trivy-vuln.outcome }}" == "failure" ]]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> **Vulnerabilities found above severity threshold.** Review and remediate." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Trivy found vulnerabilities at or above '${{ inputs.severity-threshold }}' severity in the container image."
+            exit 1
+          fi
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 7 — License Compliance (licensed)
+  # ─────────────────────────────────────────────────────────────────────────────
+  license-compliance:
+    name: License Compliance
+    if: inputs.enable-license-check == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.actions.githubusercontent.com:443
+            registry.npmjs.org:443
+            pypi.org:443
+            rubygems.org:443
+            codeload.github.com:443
+            objects.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Ruby for licensed
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: false
+
+      - name: Install licensed
+        run: gem install licensed --no-document
+
+      - name: Create licensed configuration if absent
+        run: |
+          if [[ ! -f ".licensed.yml" ]]; then
+            cat > .licensed.yml <<'LICENSED_CONFIG'
+          name: compliance-check
+          allowed:
+            - MIT
+            - Apache-2.0
+            - BSD-2-Clause
+            - BSD-3-Clause
+            - ISC
+            - CC0-1.0
+            - CC-BY-4.0
+            - Unlicense
+            - Python-2.0
+            - PSF-2.0
+          ignored:
+            - name: "your-package"
+              version: "*"
+          LICENSED_CONFIG
+          fi
+
+      - name: Cache license metadata
+        id: cache-licenses
+        uses: actions/cache@v4
+        with:
+          path: .licenses/
+          key: licenses-${{ runner.os }}-${{ hashFiles('**/package-lock.json', '**/Gemfile.lock', '**/requirements.txt', '**/go.sum', '**/Cargo.lock') }}
+          restore-keys: |
+            licenses-${{ runner.os }}-
+
+      - name: Enumerate licenses
+        run: licensed cache --force
+
+      - name: Check license compliance
+        id: license-check
+        run: |
+          licensed status --format json > license-status.json 2>&1 || true
+          licensed status 2>&1 | tee license-status.txt
+          if grep -q "Dependency has an unacceptable license" license-status.txt; then
+            echo "license_fail=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "license_fail=false" >> "$GITHUB_OUTPUT"
+          fi
+        continue-on-error: true
+
+      - name: Upload license report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: license-report-${{ github.sha }}
+          path: |
+            license-status.json
+            license-status.txt
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Generate job summary
+        if: always()
+        run: |
+          echo "## License Compliance" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f license-status.txt ]]; then
+            echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+            head -50 license-status.txt >> "$GITHUB_STEP_SUMMARY"
+            echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Allowed families | MIT, Apache-2.0, BSD-*, ISC, CC0, Unlicense |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Report artifact | \`license-report-${{ github.sha }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status | ${{ steps.license-check.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail on non-compliant licenses
+        if: steps.license-check.outputs.license_fail == 'true'
+        run: |
+          echo "::error::License compliance check failed. Review license-status.txt artifact for details."
+          exit 1
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 8 — OpenSSF Scorecard
+  # ─────────────────────────────────────────────────────────────────────────────
+  scorecard:
+    name: OpenSSF Scorecard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Scorecard is always enabled — it is a project health metric, not gated
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      security-events: write
+      id-token: write
+      contents: read
+      actions: read
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            api.osv.dev:443
+            github.com:443
+            *.actions.githubusercontent.com:443
+            api.scorecard.dev:443
+            bestpractices.coreinfrastructure.org:443
+            www.bestpractices.dev:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+            *.sigstore.dev:443
+            *.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Run OpenSSF Scorecard
+        id: scorecard
+        uses: ossf/scorecard-action@v2.4.0
+        with:
+          results_file: scorecard-results.sarif
+          results_format: sarif
+          repo_token: ${{ secrets.SCORECARD_TOKEN || secrets.GITHUB_TOKEN }}
+          publish_results: ${{ inputs.scorecard-publish }}
+        continue-on-error: true
+
+      - name: Upload Scorecard SARIF to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always() && steps.scorecard.outcome != 'skipped'
+        with:
+          sarif_file: scorecard-results.sarif
+          category: "openssf-scorecard"
+
+      - name: Upload Scorecard results artifact
+        uses: actions/upload-artifact@v4
+        if: always() && steps.scorecard.outcome != 'skipped'
+        with:
+          name: scorecard-results-${{ github.sha }}
+          path: scorecard-results.sarif
+          retention-days: 30
+
+      - name: Generate job summary
+        if: always()
+        run: |
+          echo "## OpenSSF Scorecard" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Publish to dashboard | ${{ inputs.scorecard-publish }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Results | [Security tab](https://github.com/${{ github.repository }}/security/code-scanning) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status | ${{ steps.scorecard.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "View full scorecard at [scorecard.dev](https://scorecard.dev/viewer/?uri=github.com/${{ github.repository }})." >> "$GITHUB_STEP_SUMMARY"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Final aggregate status gate — required by branch protection
+  # ─────────────────────────────────────────────────────────────────────────────
+  security-gate:
+    name: Security Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: always()
+    needs:
+      - codeql-analysis
+      - dependency-review
+      - secret-scanning
+      - sbom-generation
+      - slsa-provenance
+      - container-scan
+      - license-compliance
+      - scorecard
+    permissions: {}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: block
+          allowed-endpoints: ""
+
+      - name: Evaluate security gate
+        run: |
+          declare -A results
+          results[codeql]="${{ needs.codeql-analysis.result }}"
+          results[dep-review]="${{ needs.dependency-review.result }}"
+          results[secrets]="${{ needs.secret-scanning.result }}"
+          results[sbom]="${{ needs.sbom-generation.result }}"
+          results[slsa]="${{ needs.slsa-provenance.result }}"
+          results[container]="${{ needs.container-scan.result }}"
+          results[licenses]="${{ needs.license-compliance.result }}"
+          results[scorecard]="${{ needs.scorecard.result }}"
+
+          echo "## Security Gate Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Job | Result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-----|--------|" >> "$GITHUB_STEP_SUMMARY"
+
+          FAILED=false
+
+          for job in "${!results[@]}"; do
+            result="${results[$job]}"
+            icon="✅"
+            if [[ "$result" == "failure" ]]; then
+              icon="❌"
+              FAILED=true
+            elif [[ "$result" == "cancelled" ]]; then
+              icon="⚠️"
+            elif [[ "$result" == "skipped" ]]; then
+              icon="⏭️"
+            fi
+            echo "| $job | $icon $result |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$FAILED" == "true" ]]; then
+            echo "> **One or more security checks failed.** Merge is blocked." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Security gate failed. Review individual job results above."
+            exit 1
+          else
+            echo "> All enabled security checks passed or were skipped." >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::Security gate passed."
+          fi

@@ -1,0 +1,337 @@
+name: "Notify"
+description: "Universal notification composite action. Sends formatted status notifications to Slack, Discord, and/or Microsoft Teams with context-aware colors and optional failure mentions."
+
+inputs:
+  status:
+    description: "Job status: success, failure, or cancelled."
+    required: true
+  title:
+    description: 'Notification title (e.g. "Deploy to production"). Defaults to the workflow name.'
+    required: false
+    default: "${{ github.workflow }}"
+  message:
+    description: "Optional body text appended to the standard notification."
+    required: false
+    default: ""
+  slack-webhook-url:
+    description: "Slack Incoming Webhook URL. No notification sent if empty."
+    required: false
+    default: ""
+  discord-webhook-url:
+    description: "Discord Webhook URL. No notification sent if empty."
+    required: false
+    default: ""
+  teams-webhook-url:
+    description: "Microsoft Teams Incoming Webhook URL (Workflows connector). No notification sent if empty."
+    required: false
+    default: ""
+  mention-on-failure:
+    description: "User/group ID to mention on failure. Slack: use <@U012AB3CD> or <!here>. Discord: use a numeric user ID."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    # -----------------------------------------------------------------------
+    # 1. Resolve display values shared across all channels.
+    # -----------------------------------------------------------------------
+    - name: Resolve notification context
+      id: ctx
+      shell: bash
+      run: |
+        STATUS="${{ inputs.status }}"
+
+        # Human-readable label, emoji, and platform color codes.
+        case "$STATUS" in
+          success)
+            LABEL="Success"
+            EMOJI="✅"
+            COLOR_HEX="#22c55e"
+            COLOR_INT="2277342"
+            ;;
+          failure)
+            LABEL="Failure"
+            EMOJI="❌"
+            COLOR_HEX="#ef4444"
+            COLOR_INT="15623236"
+            ;;
+          cancelled)
+            LABEL="Cancelled"
+            EMOJI="⚠️"
+            COLOR_HEX="#f59e0b"
+            COLOR_INT="16105995"
+            ;;
+          *)
+            LABEL="$STATUS"
+            EMOJI="🔔"
+            COLOR_HEX="#6b7280"
+            COLOR_INT="7041408"
+            ;;
+        esac
+
+        # Short commit SHA (7 chars).
+        SHORT_SHA="${GITHUB_SHA:0:7}"
+
+        # Run URL.
+        RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+        # Commit URL.
+        COMMIT_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}"
+
+        # First line of the commit message (max 80 chars).
+        COMMIT_MSG=$(echo "${{ github.event.head_commit.message }}" | head -1 | cut -c1-80)
+
+        echo "label=$LABEL"             >> "$GITHUB_OUTPUT"
+        echo "emoji=$EMOJI"             >> "$GITHUB_OUTPUT"
+        echo "color-hex=$COLOR_HEX"     >> "$GITHUB_OUTPUT"
+        echo "color-int=$COLOR_INT"     >> "$GITHUB_OUTPUT"
+        echo "short-sha=$SHORT_SHA"     >> "$GITHUB_OUTPUT"
+        echo "run-url=$RUN_URL"         >> "$GITHUB_OUTPUT"
+        echo "commit-url=$COMMIT_URL"   >> "$GITHUB_OUTPUT"
+        echo "commit-msg=$COMMIT_MSG"   >> "$GITHUB_OUTPUT"
+
+    # -----------------------------------------------------------------------
+    # 2. Slack notification — Block Kit with attachment color bar.
+    # -----------------------------------------------------------------------
+    - name: Notify Slack
+      if: inputs.slack-webhook-url != ''
+      shell: bash
+      env:
+        SLACK_WEBHOOK_URL: ${{ inputs.slack-webhook-url }}
+      run: |
+        STATUS="${{ inputs.status }}"
+        MENTION_BLOCK=""
+        if [ "$STATUS" = "failure" ] && [ -n "${{ inputs.mention-on-failure }}" ]; then
+          MENTION_BLOCK=',{"type":"section","text":{"type":"mrkdwn","text":"${{ inputs.mention-on-failure }} — this run needs attention."}}'
+        fi
+
+        EXTRA_BLOCK=""
+        if [ -n "${{ inputs.message }}" ]; then
+          # Escape double-quotes in the message to keep JSON valid.
+          SAFE_MSG=$(printf '%s' '${{ inputs.message }}' | sed 's/"/\\"/g')
+          EXTRA_BLOCK=',{"type":"section","text":{"type":"mrkdwn","text":"'"$SAFE_MSG"'"}}'
+        fi
+
+        COMMIT_MSG=$(printf '%s' '${{ steps.ctx.outputs.commit-msg }}' | sed 's/"/\\"/g')
+
+        PAYLOAD=$(printf '%s' '{
+          "attachments": [{
+            "color": "${{ steps.ctx.outputs.color-hex }}",
+            "blocks": [
+              {
+                "type": "header",
+                "text": {
+                  "type": "plain_text",
+                  "text": "${{ steps.ctx.outputs.emoji }} ${{ inputs.title }} \u2014 ${{ steps.ctx.outputs.label }}",
+                  "emoji": true
+                }
+              },
+              {
+                "type": "section",
+                "fields": [
+                  {"type": "mrkdwn", "text": "*Repository:*\n<'"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"'|'"${GITHUB_REPOSITORY}"'>"},
+                  {"type": "mrkdwn", "text": "*Branch:*\n`'"${GITHUB_REF_NAME}"'`"},
+                  {"type": "mrkdwn", "text": "*Commit:*\n<${{ steps.ctx.outputs.commit-url }}|`${{ steps.ctx.outputs.short-sha }}`>"},
+                  {"type": "mrkdwn", "text": "*Triggered by:*\n'"${GITHUB_ACTOR}"'"}
+                ]
+              },
+              {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "'"$COMMIT_MSG"'"}
+              },
+              {
+                "type": "actions",
+                "elements": [{
+                  "type": "button",
+                  "text": {"type": "plain_text", "text": "View Run", "emoji": true},
+                  "url": "${{ steps.ctx.outputs.run-url }}"
+                }]
+              },
+              {
+                "type": "context",
+                "elements": [{
+                  "type": "mrkdwn",
+                  "text": "Workflow: `'"${GITHUB_WORKFLOW}"'` \u00b7 Run #'"${GITHUB_RUN_NUMBER}"'"
+                }]
+              }
+              '"$EXTRA_BLOCK"'
+              '"$MENTION_BLOCK"'
+            ]
+          }]
+        }')
+
+        HTTP_STATUS=$(curl -s -o /tmp/slack_resp.txt -w "%{http_code}" \
+          -X POST \
+          -H "Content-Type: application/json" \
+          -d "$PAYLOAD" \
+          "$SLACK_WEBHOOK_URL")
+
+        if [ "$HTTP_STATUS" -ne 200 ]; then
+          echo "::warning::Slack notification failed (HTTP $HTTP_STATUS): $(cat /tmp/slack_resp.txt)"
+        else
+          echo "Slack notification sent (HTTP $HTTP_STATUS)."
+        fi
+
+    # -----------------------------------------------------------------------
+    # 3. Discord notification — Rich Embed.
+    # -----------------------------------------------------------------------
+    - name: Notify Discord
+      if: inputs.discord-webhook-url != ''
+      shell: bash
+      env:
+        DISCORD_WEBHOOK_URL: ${{ inputs.discord-webhook-url }}
+      run: |
+        STATUS="${{ inputs.status }}"
+
+        CONTENT=""
+        if [ "$STATUS" = "failure" ] && [ -n "${{ inputs.mention-on-failure }}" ]; then
+          CONTENT="<@${{ inputs.mention-on-failure }}> this build needs attention."
+        fi
+
+        EXTRA_FIELD=""
+        if [ -n "${{ inputs.message }}" ]; then
+          SAFE_MSG=$(printf '%s' '${{ inputs.message }}' | sed 's/"/\\"/g')
+          EXTRA_FIELD=',{"name":"Message","value":"'"$SAFE_MSG"'","inline":false}'
+        fi
+
+        COMMIT_MSG=$(printf '%s' '${{ steps.ctx.outputs.commit-msg }}' | sed 's/"/\\"/g')
+        TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+        PAYLOAD=$(printf '%s' '{
+          "content": "'"$CONTENT"'",
+          "embeds": [{
+            "title": "${{ steps.ctx.outputs.emoji }} ${{ inputs.title }} \u2014 ${{ steps.ctx.outputs.label }}",
+            "url": "${{ steps.ctx.outputs.run-url }}",
+            "color": ${{ steps.ctx.outputs.color-int }},
+            "fields": [
+              {"name": "Repository", "value": "'"${GITHUB_REPOSITORY}"'", "inline": true},
+              {"name": "Branch", "value": "`'"${GITHUB_REF_NAME}"'`", "inline": true},
+              {"name": "Actor", "value": "'"${GITHUB_ACTOR}"'", "inline": true},
+              {"name": "Commit", "value": "[`${{ steps.ctx.outputs.short-sha }}`](${{ steps.ctx.outputs.commit-url }}) '"$COMMIT_MSG"'", "inline": false}
+              '"$EXTRA_FIELD"'
+            ],
+            "footer": {"text": "'"${GITHUB_WORKFLOW}"' \u00b7 Run #'"${GITHUB_RUN_NUMBER}"'"},
+            "timestamp": "'"$TIMESTAMP"'"
+          }]
+        }')
+
+        HTTP_STATUS=$(curl -s -o /tmp/discord_resp.txt -w "%{http_code}" \
+          -X POST \
+          -H "Content-Type: application/json" \
+          -d "$PAYLOAD" \
+          "$DISCORD_WEBHOOK_URL")
+
+        # Discord returns 204 No Content on success.
+        if [ "$HTTP_STATUS" -ne 200 ] && [ "$HTTP_STATUS" -ne 204 ]; then
+          echo "::warning::Discord notification failed (HTTP $HTTP_STATUS): $(cat /tmp/discord_resp.txt)"
+        else
+          echo "Discord notification sent (HTTP $HTTP_STATUS)."
+        fi
+
+    # -----------------------------------------------------------------------
+    # 4. Microsoft Teams notification — Adaptive Card via Workflows connector.
+    # -----------------------------------------------------------------------
+    - name: Notify Microsoft Teams
+      if: inputs.teams-webhook-url != ''
+      shell: bash
+      env:
+        TEAMS_WEBHOOK_URL: ${{ inputs.teams-webhook-url }}
+      run: |
+        STATUS="${{ inputs.status }}"
+
+        MENTION_BLOCK=""
+        if [ "$STATUS" = "failure" ] && [ -n "${{ inputs.mention-on-failure }}" ]; then
+          MENTION_BLOCK=',{"type":"TextBlock","text":"⚠️ Attention: ${{ inputs.mention-on-failure }}","wrap":true,"color":"Attention","weight":"Bolder"}'
+        fi
+
+        EXTRA_BLOCK=""
+        if [ -n "${{ inputs.message }}" ]; then
+          SAFE_MSG=$(printf '%s' '${{ inputs.message }}' | sed 's/"/\\"/g')
+          EXTRA_BLOCK=',{"type":"TextBlock","text":"'"$SAFE_MSG"'","wrap":true}'
+        fi
+
+        COMMIT_MSG=$(printf '%s' '${{ steps.ctx.outputs.commit-msg }}' | sed 's/"/\\"/g')
+
+        PAYLOAD=$(printf '%s' '{
+          "type": "message",
+          "attachments": [{
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": {
+              "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+              "type": "AdaptiveCard",
+              "version": "1.4",
+              "body": [
+                {
+                  "type": "TextBlock",
+                  "text": "${{ steps.ctx.outputs.emoji }} ${{ inputs.title }} \u2014 ${{ steps.ctx.outputs.label }}",
+                  "weight": "Bolder",
+                  "size": "Medium",
+                  "wrap": true
+                },
+                {
+                  "type": "FactSet",
+                  "facts": [
+                    {"title": "Repository", "value": "'"${GITHUB_REPOSITORY}"'"},
+                    {"title": "Branch / Ref", "value": "'"${GITHUB_REF_NAME}"'"},
+                    {"title": "Commit", "value": "${{ steps.ctx.outputs.short-sha }}"},
+                    {"title": "Message", "value": "'"$COMMIT_MSG"'"},
+                    {"title": "Actor", "value": "'"${GITHUB_ACTOR}"'"},
+                    {"title": "Workflow", "value": "'"${GITHUB_WORKFLOW}"' \u00b7 Run #'"${GITHUB_RUN_NUMBER}"'"}
+                  ]
+                }
+                '"$EXTRA_BLOCK"'
+                '"$MENTION_BLOCK"'
+              ],
+              "actions": [
+                {
+                  "type": "Action.OpenUrl",
+                  "title": "View Run",
+                  "url": "${{ steps.ctx.outputs.run-url }}"
+                },
+                {
+                  "type": "Action.OpenUrl",
+                  "title": "View Commit",
+                  "url": "${{ steps.ctx.outputs.commit-url }}"
+                }
+              ]
+            }
+          }]
+        }')
+
+        HTTP_STATUS=$(curl -s -o /tmp/teams_resp.txt -w "%{http_code}" \
+          -X POST \
+          -H "Content-Type: application/json" \
+          -d "$PAYLOAD" \
+          "$TEAMS_WEBHOOK_URL")
+
+        if [ "$HTTP_STATUS" -ne 200 ] && [ "$HTTP_STATUS" -ne 202 ]; then
+          echo "::warning::Teams notification failed (HTTP $HTTP_STATUS): $(cat /tmp/teams_resp.txt)"
+        else
+          echo "Teams notification sent (HTTP $HTTP_STATUS)."
+        fi
+
+    # -----------------------------------------------------------------------
+    # 5. Job summary.
+    # -----------------------------------------------------------------------
+    - name: Write job summary
+      shell: bash
+      run: |
+        SLACK_STATUS="No (not configured)"
+        DISCORD_STATUS="No (not configured)"
+        TEAMS_STATUS="No (not configured)"
+        [ -n "${{ inputs.slack-webhook-url }}" ]   && SLACK_STATUS="Sent"
+        [ -n "${{ inputs.discord-webhook-url }}" ] && DISCORD_STATUS="Sent"
+        [ -n "${{ inputs.teams-webhook-url }}" ]   && TEAMS_STATUS="Sent"
+
+        cat >> "$GITHUB_STEP_SUMMARY" <<SUMMARY_EOF
+        ## ${{ steps.ctx.outputs.emoji }} Notification — ${{ steps.ctx.outputs.label }}
+
+        | Channel | Status |
+        |---------|--------|
+        | Slack   | $SLACK_STATUS |
+        | Discord | $DISCORD_STATUS |
+        | Teams   | $TEAMS_STATUS |
+
+        **Commit:** [${{ steps.ctx.outputs.short-sha }}](${{ steps.ctx.outputs.commit-url }}) · **Actor:** ${{ github.actor }} · **Ref:** ${{ github.ref_name }}
+        SUMMARY_EOF

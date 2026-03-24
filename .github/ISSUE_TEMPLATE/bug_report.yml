@@ -1,0 +1,178 @@
+name: Bug Report
+description: File a bug report to help us improve
+title: "[Bug]: "
+labels: ["bug", "needs-triage"]
+assignees: []
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to fill out this bug report! Please provide as much detail as possible to help us investigate and fix the issue.
+
+  - type: input
+    id: summary
+    attributes:
+      label: Bug Summary
+      description: A clear and concise description of what the bug is.
+      placeholder: e.g. Action fails silently when GITHUB_TOKEN is missing
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: Provide step-by-step instructions to reproduce the behavior.
+      placeholder: |
+        1. Create a workflow with step '...'
+        2. Push to branch '...'
+        3. Observe the run '...'
+        4. See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected Behavior
+      description: A clear and concise description of what you expected to happen.
+      placeholder: The action should complete successfully and output '...'
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: Actual Behavior
+      description: A clear and concise description of what actually happened.
+      placeholder: The action exits with code 1 and prints '...'
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      description: How severely does this bug impact your workflow?
+      options:
+        - "Critical - Blocks all usage"
+        - "High - Major functionality broken"
+        - "Medium - Partial functionality broken"
+        - "Low - Minor inconvenience or cosmetic issue"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Runner OS
+      description: What operating system is the GitHub Actions runner using?
+      options:
+        - ubuntu-latest
+        - ubuntu-22.04
+        - ubuntu-20.04
+        - windows-latest
+        - windows-2022
+        - windows-2019
+        - macos-latest
+        - macos-14
+        - macos-13
+        - macos-12
+        - Self-hosted Linux
+        - Self-hosted Windows
+        - Self-hosted macOS
+        - Other (specify in additional context)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: browser
+    attributes:
+      label: Browser (if applicable)
+      description: If the bug involves GitHub UI, which browser are you using?
+      options:
+        - "Not applicable"
+        - Chrome / Chromium
+        - Firefox
+        - Safari
+        - Edge
+        - Other
+    validations:
+      required: false
+
+  - type: input
+    id: action-version
+    attributes:
+      label: Action Version
+      description: Which version of the action are you using? (e.g. v1.2.3 or commit SHA)
+      placeholder: "v1.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: runner-version
+    attributes:
+      label: GitHub Actions Runner Version
+      description: Runner version, if known (from the job logs header).
+      placeholder: "2.317.0"
+    validations:
+      required: false
+
+  - type: textarea
+    id: workflow-snippet
+    attributes:
+      label: Workflow Configuration
+      description: |
+        Paste the relevant portion of your workflow YAML. Remove any secrets before posting.
+      render: yaml
+      placeholder: |
+        - name: My Action
+          uses: owner/repo@v1
+          with:
+            input: value
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Log Output
+      description: |
+        Paste any relevant log output from the failed run. Enable debug logging by setting secret `ACTIONS_STEP_DEBUG=true`.
+      render: shell
+      placeholder: |
+        ##[error] Something went wrong
+        ##[debug] ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: |
+        If applicable, add screenshots to help explain your problem.
+        You can drag and drop images directly into this text area.
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional Context
+      description: Add any other context about the problem here.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I have searched the existing issues and this is not a duplicate.
+          required: true
+        - label: I have read the documentation and this behavior is not expected.
+          required: true
+        - label: I have removed all secrets and sensitive information from this report.
+          required: true

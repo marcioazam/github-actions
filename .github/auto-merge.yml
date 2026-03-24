@@ -1,0 +1,24 @@
+rules:
+  - match:
+      author: dependabot[bot]
+      labels: [dependencies]
+      update-type: ["version-update:semver-patch", "version-update:semver-minor"]
+    merge:
+      method: squash
+      delete-branch: true
+  - match:
+      author: renovate[bot]
+      labels: [dependencies]
+    merge:
+      method: squash
+      delete-branch: true
+  - match:
+      author: github-actions[bot]
+      labels: ["autorelease: pending"]
+    merge:
+      method: squash
+      delete-branch: true
+requirements:
+  required-status-checks: true
+  no-changes-requested: true
+  no-conflicts: true

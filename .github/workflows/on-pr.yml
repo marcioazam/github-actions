@@ -1,0 +1,266 @@
+name: On Pull Request
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    branches:
+      - main
+      - develop
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ── Guard ─────────────────────────────────────────────────────────────────
+  guard:
+    name: Draft Guard
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@91182cccc01eb5e233317b32e39f4b7c47dce20
+        with:
+          egress-policy: block
+          allowed-endpoints: ""
+
+      - name: Skip if draft
+        id: check
+        run: |
+          if [ "${{ github.event.pull_request.draft }}" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "PR is a draft — skipping all checks."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ── Auto-label by changed files ───────────────────────────────────────────
+  label:
+    name: Auto-label PR
+    needs: guard
+    if: needs.guard.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@91182cccc01eb5e233317b32e39f4b7c47dce20
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af68
+        with:
+          persist-credentials: false
+
+      - name: Apply file-based labels
+        uses: actions/labeler@8558fd74291d67161a8a6ce69e924d83f7f0c9b
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          configuration-path: .github/labeler.yml
+          sync-labels: true
+
+  # ── PR size labeler ───────────────────────────────────────────────────────
+  size-label:
+    name: PR Size Label
+    needs: guard
+    if: needs.guard.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@91182cccc01eb5e233317b32e39f4b7c47dce20
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+
+      - name: Label PR by size
+        uses: codelytv/pr-size-labeler@b5c36e0873d7e9594040e7fff9e7cc3f4b3e7025
+        with:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          xs_max_size: 10
+          s_max_size: 50
+          m_max_size: 200
+          l_max_size: 500
+          fail_if_xl: false
+          message_if_xl: >
+            This PR is very large. Consider splitting it into smaller, focused
+            pull requests to make review easier and reduce merge risk.
+
+  # ── Auto-assign reviewers ─────────────────────────────────────────────────
+  assign-reviewers:
+    name: Assign Reviewers
+    needs: guard
+    if: >
+      needs.guard.outputs.skip == 'false' &&
+      github.event.action == 'opened'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@91182cccc01eb5e233317b32e39f4b7c47dce20
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+
+      - name: Auto-assign reviewers from CODEOWNERS
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            // Request review from the team defined in CODEOWNERS.
+            // Adjust the team slug to match your organisation.
+            const reviewers = [];
+            const teamReviewers = ['platform-team'];
+
+            try {
+              await github.rest.pulls.requestReviewers({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.pull_request.number,
+                reviewers,
+                team_reviewers: teamReviewers,
+              });
+              core.info(`Requested review from teams: ${teamReviewers.join(', ')}`);
+            } catch (error) {
+              core.warning(`Could not assign reviewers: ${error.message}`);
+            }
+
+  # ── CI pipeline ───────────────────────────────────────────────────────────
+  ci:
+    name: CI Pipeline
+    needs: guard
+    if: needs.guard.outputs.skip == 'false'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: read
+    with:
+      node-version: "20"
+      run-lint: true
+      run-tests: true
+      upload-coverage: false
+      environment: staging
+    secrets:
+      codecov-token: ${{ secrets.CODECOV_TOKEN }}
+
+  # ── Security checks ───────────────────────────────────────────────────────
+  security:
+    name: Security Scan
+    needs: [guard, ci]
+    if: needs.guard.outputs.skip == 'false'
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    with:
+      severity-threshold: HIGH
+      fail-on-findings: false
+      scan-dependencies: true
+      scan-code: true
+    secrets:
+      snyk-token: ${{ secrets.SNYK_TOKEN }}
+
+  # ── PR review automation ──────────────────────────────────────────────────
+  pr-review:
+    name: PR Review Checks
+    needs: [guard, ci]
+    if: needs.guard.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@91182cccc01eb5e233317b32e39f4b7c47dce20
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af68
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Validate PR title follows Conventional Commits
+        uses: amannn/action-semantic-pull-request@0723387faaf9b38adef4775cd42cfd5155ed6017
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            docs
+            style
+            refactor
+            perf
+            test
+            build
+            ci
+            chore
+            revert
+          requireScope: false
+          subjectPattern: ^(?![A-Z]).+$
+          subjectPatternError: >
+            The subject "{subject}" found in the pull request title "{title}"
+            must not start with an uppercase character.
+
+      - name: Check for linked issue
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const body = context.payload.pull_request.body || '';
+            const linkedIssuePattern = /(close[sd]?|fix(e[sd])?|resolve[sd]?)\s+#\d+/i;
+            const issueRefPattern = /#\d+/;
+
+            if (!linkedIssuePattern.test(body) && !issueRefPattern.test(body)) {
+              core.warning(
+                'No linked issue found in PR description. ' +
+                'Consider referencing an issue using "Closes #<number>" or "Fixes #<number>".'
+              );
+            } else {
+              core.info('Linked issue reference found.');
+            }
+
+      - name: Enforce description length
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const body = context.payload.pull_request.body || '';
+            const MIN_LENGTH = 50;
+
+            if (body.trim().length < MIN_LENGTH) {
+              core.setFailed(
+                `PR description is too short (${body.trim().length} chars). ` +
+                `Please provide at least ${MIN_LENGTH} characters describing the change, ` +
+                'its motivation, and any relevant context.'
+              );
+            } else {
+              core.info(`PR description length OK (${body.trim().length} chars).`);
+            }

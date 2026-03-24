@@ -1,0 +1,243 @@
+name: "Docker Build & Push"
+description: "Composite action for multi-arch Docker image build and push with GHCR/DockerHub login, cosign signing, and SBOM generation."
+
+inputs:
+  context:
+    description: "Docker build context path."
+    required: false
+    default: "."
+  dockerfile:
+    description: "Path to the Dockerfile."
+    required: false
+    default: "Dockerfile"
+  image-name:
+    description: "Image name without registry prefix (e.g. my-org/my-app)."
+    required: true
+  tags:
+    description: "Newline-separated list of full image tags. If empty, docker/metadata-action generates them."
+    required: false
+    default: ""
+  push:
+    description: "Whether to push the image to the registry."
+    required: false
+    default: "true"
+  registry:
+    description: "Target container registry: ghcr.io or docker.io."
+    required: false
+    default: "ghcr.io"
+  platforms:
+    description: "Comma-separated list of target platforms for multi-arch builds."
+    required: false
+    default: "linux/amd64,linux/arm64"
+  build-args:
+    description: "Newline-separated list of Docker build arguments (KEY=VALUE)."
+    required: false
+    default: ""
+  cache-from:
+    description: "Cache source for docker/build-push-action. Defaults to GitHub Actions cache."
+    required: false
+    default: ""
+  cache-to:
+    description: "Cache destination for docker/build-push-action. Defaults to GitHub Actions cache (mode=max)."
+    required: false
+    default: ""
+  labels:
+    description: "Newline-separated list of additional image labels (KEY=VALUE)."
+    required: false
+    default: ""
+  sign-image:
+    description: "Whether to sign the image with cosign after push."
+    required: false
+    default: "false"
+  # Credentials — passed as inputs so callers can supply secrets explicitly.
+  registry-username:
+    description: "Registry username. Defaults to GITHUB_ACTOR for GHCR, or DOCKERHUB_USERNAME secret for Docker Hub."
+    required: false
+    default: ""
+  registry-password:
+    description: "Registry password / token. Defaults to github.token for GHCR, or DOCKERHUB_TOKEN secret for Docker Hub."
+    required: false
+    default: ""
+
+outputs:
+  image-digest:
+    description: "SHA-256 digest of the built/pushed image (e.g. sha256:abc123...)."
+    value: ${{ steps.build-push.outputs.digest }}
+  image-tags:
+    description: "Newline-separated list of full image tags that were applied."
+    value: ${{ steps.meta.outputs.tags }}
+  sbom-path:
+    description: "Path to the generated SBOM file (sbom.spdx.json)."
+    value: ${{ steps.sbom.outputs.sbom-path }}
+
+runs:
+  using: "composite"
+  steps:
+    # -----------------------------------------------------------------------
+    # 1. QEMU — required for cross-platform emulation (arm64 on amd64 runners).
+    # -----------------------------------------------------------------------
+    - name: Set up QEMU
+      uses: docker/setup-qemu-action@v3
+
+    # -----------------------------------------------------------------------
+    # 2. Buildx — multi-platform builder.
+    # -----------------------------------------------------------------------
+    - name: Set up Docker Buildx
+      id: buildx
+      uses: docker/setup-buildx-action@v3
+      with:
+        install: true
+
+    # -----------------------------------------------------------------------
+    # 3. Generate OCI-compliant labels and canonical tags via docker/metadata-action.
+    # -----------------------------------------------------------------------
+    - name: Extract Docker metadata
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ inputs.registry }}/${{ inputs.image-name }}
+        tags: |
+          ${{ inputs.tags != '' && inputs.tags || 'type=ref,event=branch
+          type=ref,event=pr
+          type=semver,pattern={{version}}
+          type=semver,pattern={{major}}.{{minor}}
+          type=sha,prefix=sha-' }}
+        labels: |
+          org.opencontainers.image.title=${{ inputs.image-name }}
+          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          org.opencontainers.image.revision=${{ github.sha }}
+          ${{ inputs.labels }}
+
+    # -----------------------------------------------------------------------
+    # 4. Registry login.
+    # -----------------------------------------------------------------------
+    - name: Login to GHCR
+      if: inputs.registry == 'ghcr.io' && inputs.push == 'true'
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ inputs.registry-username != '' && inputs.registry-username || github.actor }}
+        password: ${{ inputs.registry-password != '' && inputs.registry-password || github.token }}
+
+    - name: Login to Docker Hub
+      if: inputs.registry == 'docker.io' && inputs.push == 'true'
+      uses: docker/login-action@v3
+      with:
+        registry: docker.io
+        username: ${{ inputs.registry-username }}
+        password: ${{ inputs.registry-password }}
+
+    # -----------------------------------------------------------------------
+    # 5. Resolve cache parameters.
+    # -----------------------------------------------------------------------
+    - name: Resolve cache parameters
+      id: cache-params
+      shell: bash
+      run: |
+        CACHE_FROM="${{ inputs.cache-from }}"
+        CACHE_TO="${{ inputs.cache-to }}"
+
+        if [ -z "$CACHE_FROM" ]; then
+          CACHE_FROM="type=gha"
+        fi
+        if [ -z "$CACHE_TO" ]; then
+          CACHE_TO="type=gha,mode=max"
+        fi
+
+        echo "cache-from=$CACHE_FROM" >> "$GITHUB_OUTPUT"
+        echo "cache-to=$CACHE_TO"   >> "$GITHUB_OUTPUT"
+
+    # -----------------------------------------------------------------------
+    # 6. Build and optionally push.
+    # -----------------------------------------------------------------------
+    - name: Build and push image
+      id: build-push
+      uses: docker/build-push-action@v6
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.dockerfile }}
+        platforms: ${{ inputs.platforms }}
+        push: ${{ inputs.push }}
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        build-args: ${{ inputs.build-args }}
+        cache-from: ${{ steps.cache-params.outputs.cache-from }}
+        cache-to: ${{ steps.cache-params.outputs.cache-to }}
+        provenance: true
+        sbom: false # We generate SBOM with anchore/sbom-action below for richer output.
+
+    # -----------------------------------------------------------------------
+    # 7. Generate SBOM with anchore/sbom-action.
+    # -----------------------------------------------------------------------
+    - name: Generate SBOM
+      id: sbom
+      if: inputs.push == 'true'
+      uses: anchore/sbom-action@v0
+      with:
+        image: ${{ inputs.registry }}/${{ inputs.image-name }}@${{ steps.build-push.outputs.digest }}
+        format: spdx-json
+        output-file: sbom.spdx.json
+        upload-artifact: true
+        upload-release-assets: false
+
+    - name: Set SBOM output path
+      id: sbom-path
+      if: inputs.push == 'true'
+      shell: bash
+      run: echo "sbom-path=sbom.spdx.json" >> "$GITHUB_OUTPUT"
+
+    # -----------------------------------------------------------------------
+    # 8. Sign image with cosign (keyless, OIDC-based).
+    # -----------------------------------------------------------------------
+    - name: Install cosign
+      if: inputs.sign-image == 'true' && inputs.push == 'true'
+      uses: sigstore/cosign-installer@v3
+
+    - name: Sign image with cosign
+      if: inputs.sign-image == 'true' && inputs.push == 'true'
+      shell: bash
+      env:
+        COSIGN_EXPERIMENTAL: "1"
+      run: |
+        IMAGE_REF="${{ inputs.registry }}/${{ inputs.image-name }}@${{ steps.build-push.outputs.digest }}"
+        echo "Signing image: $IMAGE_REF"
+        cosign sign --yes "$IMAGE_REF"
+
+    # -----------------------------------------------------------------------
+    # 9. Attest SBOM.
+    # -----------------------------------------------------------------------
+    - name: Attest SBOM with cosign
+      if: inputs.sign-image == 'true' && inputs.push == 'true'
+      shell: bash
+      env:
+        COSIGN_EXPERIMENTAL: "1"
+      run: |
+        IMAGE_REF="${{ inputs.registry }}/${{ inputs.image-name }}@${{ steps.build-push.outputs.digest }}"
+        cosign attest --yes \
+          --predicate sbom.spdx.json \
+          --type spdxjson \
+          "$IMAGE_REF"
+
+    # -----------------------------------------------------------------------
+    # 10. Summary.
+    # -----------------------------------------------------------------------
+    - name: Write job summary
+      shell: bash
+      run: |
+        cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+        ## Docker Build Summary
+
+        | Field    | Value |
+        |----------|-------|
+        | Registry | \`${{ inputs.registry }}\` |
+        | Image    | \`${{ inputs.image-name }}\` |
+        | Digest   | \`${{ steps.build-push.outputs.digest }}\` |
+        | Platforms | \`${{ inputs.platforms }}\` |
+        | Pushed   | \`${{ inputs.push }}\` |
+        | Signed   | \`${{ inputs.sign-image }}\` |
+
+        **Tags:**
+        \`\`\`
+        ${{ steps.meta.outputs.tags }}
+        \`\`\`
+        EOF

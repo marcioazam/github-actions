@@ -1,0 +1,94 @@
+name: On Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI Pipeline
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      checks: write
+    with:
+      node-version: "20"
+      run-lint: true
+      run-tests: true
+      upload-coverage: false
+      environment: production
+    secrets:
+      codecov-token: ${{ secrets.CODECOV_TOKEN }}
+
+  security:
+    name: Security Scan
+    uses: ./.github/workflows/security.yml
+    needs: ci
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    with:
+      severity-threshold: MEDIUM
+      fail-on-findings: true
+      scan-dependencies: true
+      scan-code: true
+    secrets:
+      snyk-token: ${{ secrets.SNYK_TOKEN }}
+
+  release:
+    name: Create Release
+    uses: ./.github/workflows/release.yml
+    needs: [ci, security]
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    with:
+      tag: ${{ github.ref_name }}
+      generate-sbom: true
+      sign-artifacts: true
+    secrets:
+      npm-token: ${{ secrets.NPM_TOKEN }}
+      docker-username: ${{ secrets.DOCKER_USERNAME }}
+      docker-password: ${{ secrets.DOCKER_PASSWORD }}
+
+  deploy-staging:
+    name: Deploy to Staging
+    uses: ./.github/workflows/deploy.yml
+    needs: release
+    permissions:
+      contents: read
+      id-token: write
+      deployments: write
+    with:
+      environment: staging
+      tag: ${{ github.ref_name }}
+      dry-run: false
+    secrets:
+      deploy-token: ${{ secrets.STAGING_DEPLOY_TOKEN }}
+      kubeconfig: ${{ secrets.STAGING_KUBECONFIG }}
+
+  deploy-production:
+    name: Deploy to Production
+    uses: ./.github/workflows/deploy.yml
+    needs: deploy-staging
+    permissions:
+      contents: read
+      id-token: write
+      deployments: write
+    with:
+      environment: production
+      tag: ${{ github.ref_name }}
+      dry-run: false
+    secrets:
+      deploy-token: ${{ secrets.PRODUCTION_DEPLOY_TOKEN }}
+      kubeconfig: ${{ secrets.PRODUCTION_KUBECONFIG }}

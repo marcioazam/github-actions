@@ -1,0 +1,26 @@
+daysBeforeStale: 60
+daysBeforeClose: 14
+exemptLabels:
+  - pinned
+  - security
+  - P0-critical
+  - P1-high
+  - blocked
+  - in-progress
+exemptMilestones: true
+exemptAssignees: true
+staleLabel: stale
+markComment: >
+  This issue has been automatically marked as stale due to inactivity.
+  It will be closed in 14 days if no further activity occurs.
+closeComment: >
+  Closed due to inactivity. Reopen if still relevant.
+pulls:
+  daysBeforeStale: 30
+  daysBeforeClose: 7
+  exemptLabels:
+    - pinned
+    - security
+    - dependencies
+    - auto-merge
+  staleLabel: stale

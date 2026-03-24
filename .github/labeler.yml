@@ -1,0 +1,227 @@
+# actions/labeler configuration
+# https://github.com/actions/labeler
+# Applied automatically via the labeler workflow on pull_request events.
+
+# =============================================================================
+# TYPE LABELS — based on what kind of change is being made
+# =============================================================================
+
+"type: documentation":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.md"
+          - "**/*.mdx"
+          - "**/*.rst"
+          - "docs/**"
+          - ".github/*.md"
+          - "CONTRIBUTING.md"
+          - "LICENSE"
+
+"type: ci":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/workflows/**"
+          - ".github/actions/**"
+          - ".github/labeler.yml"
+          - "action.yml"
+          - "action.yaml"
+
+"type: tests":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.test.ts"
+          - "**/*.test.js"
+          - "**/*.spec.ts"
+          - "**/*.spec.js"
+          - "__tests__/**"
+          - "tests/**"
+          - "test/**"
+          - "spec/**"
+          - "**/__mocks__/**"
+          - "jest.config.*"
+          - "vitest.config.*"
+          - "pytest.ini"
+          - "pyproject.toml"
+
+"type: dependencies":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "package.json"
+          - "package-lock.json"
+          - "yarn.lock"
+          - "pnpm-lock.yaml"
+          - "requirements*.txt"
+          - "Pipfile"
+          - "Pipfile.lock"
+          - "poetry.lock"
+          - "pyproject.toml"
+          - "go.mod"
+          - "go.sum"
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "*.csproj"
+          - "*.fsproj"
+          - "*.vbproj"
+          - "pom.xml"
+          - "build.gradle"
+          - "build.gradle.kts"
+          - "Gemfile"
+          - "Gemfile.lock"
+
+"type: configuration":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".editorconfig"
+          - ".eslintrc*"
+          - ".eslintignore"
+          - ".prettierrc*"
+          - ".prettierignore"
+          - "tsconfig*.json"
+          - "jsconfig.json"
+          - ".babelrc*"
+          - "babel.config.*"
+          - "rollup.config.*"
+          - "webpack.config.*"
+          - "vite.config.*"
+          - "turbo.json"
+          - ".nvmrc"
+          - ".node-version"
+          - ".python-version"
+          - "*.toml"
+          - "*.ini"
+          - ".gitignore"
+          - ".gitattributes"
+
+"type: security":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/SECURITY.md"
+          - "SECURITY.md"
+          - "**/auth/**"
+          - "**/security/**"
+          - "**/crypto/**"
+          - "**/permissions/**"
+
+# =============================================================================
+# AREA LABELS — based on which part of the codebase changed
+# =============================================================================
+
+"area: source":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/**"
+          - "lib/**"
+          - "packages/**"
+
+"area: scripts":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "scripts/**"
+          - "bin/**"
+          - "*.sh"
+          - "*.bash"
+          - "Makefile"
+          - "makefile"
+          - "*.mk"
+
+"area: infrastructure":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "terraform/**"
+          - "infra/**"
+          - "infrastructure/**"
+          - "*.tf"
+          - "*.tfvars"
+          - "kubernetes/**"
+          - "k8s/**"
+          - "helm/**"
+          - "charts/**"
+          - "docker-compose*.yml"
+          - "docker-compose*.yaml"
+          - "Dockerfile*"
+          - ".dockerignore"
+
+"area: github-actions":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/workflows/**"
+          - ".github/actions/**"
+          - "action.yml"
+          - "action.yaml"
+
+"area: docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "site/**"
+          - "website/**"
+          - "*.md"
+          - "*.mdx"
+
+# =============================================================================
+# LANGUAGE LABELS
+# =============================================================================
+
+"lang: typescript":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.ts"
+          - "**/*.tsx"
+          - "**/*.mts"
+          - "**/*.cts"
+          - "tsconfig*.json"
+
+"lang: javascript":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.js"
+          - "**/*.mjs"
+          - "**/*.cjs"
+          - "**/*.jsx"
+
+"lang: python":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.py"
+          - "**/*.pyi"
+          - "requirements*.txt"
+          - "pyproject.toml"
+          - "setup.py"
+          - "setup.cfg"
+
+"lang: go":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.go"
+          - "go.mod"
+          - "go.sum"
+
+"lang: rust":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.rs"
+          - "Cargo.toml"
+          - "Cargo.lock"
+
+"lang: java":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.java"
+          - "**/*.kt"
+          - "**/*.kts"
+          - "pom.xml"
+          - "build.gradle"
+          - "build.gradle.kts"
+
+"lang: shell":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.sh"
+          - "**/*.bash"
+          - "**/*.zsh"
+
+"lang: yaml":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.yml"
+          - "**/*.yaml"

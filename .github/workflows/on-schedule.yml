@@ -1,0 +1,189 @@
+name: Scheduled Maintenance
+
+on:
+  schedule:
+    # Weekly on Monday at 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      run-security:
+        description: "Run security scan"
+        type: boolean
+        default: true
+      run-stale:
+        description: "Run stale issue cleanup"
+        type: boolean
+        default: true
+      run-dependency-check:
+        description: "Run dependency update check"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  security-scan:
+    name: Periodic Security Scan
+    if: ${{ github.event_name == 'schedule' || inputs.run-security == true }}
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    with:
+      severity-threshold: LOW
+      fail-on-findings: false
+      scan-dependencies: true
+      scan-code: true
+    secrets:
+      snyk-token: ${{ secrets.SNYK_TOKEN }}
+
+  stale-issues:
+    name: Stale Issue Cleanup
+    if: ${{ github.event_name == 'schedule' || inputs.run-stale == true }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@91182cccc01eb5e233317b32e39f4b7c47dce20
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+
+      - name: Close stale issues and PRs
+        uses: actions/stale@5bef64f19d7facfed25c8f2b189010774f3dc29
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          stale-issue-message: >
+            This issue has been automatically marked as stale because it has not had
+            activity in the last 60 days. It will be closed in 14 days if no further
+            activity occurs. Thank you for your contribution.
+          stale-pr-message: >
+            This pull request has been automatically marked as stale because it has not
+            had activity in the last 30 days. It will be closed in 7 days if no further
+            activity occurs.
+          close-issue-message: >
+            This issue was automatically closed due to inactivity. Please reopen if
+            this is still relevant.
+          close-pr-message: >
+            This pull request was automatically closed due to inactivity. Please reopen
+            and update if you would like to continue with this change.
+          days-before-issue-stale: 60
+          days-before-pr-stale: 30
+          days-before-issue-close: 14
+          days-before-pr-close: 7
+          stale-issue-label: "stale"
+          stale-pr-label: "stale"
+          exempt-issue-labels: "pinned,security,bug,in-progress"
+          exempt-pr-labels: "pinned,security,in-progress,do-not-merge"
+          operations-per-run: 100
+
+  dependency-check:
+    name: Dependency Update Check
+    if: ${{ github.event_name == 'schedule' || inputs.run-dependency-check == true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@91182cccc01eb5e233317b32e39f4b7c47dce20
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            registry.npmjs.org:443
+            pypi.org:443
+            files.pythonhosted.org:443
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af68
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Audit npm dependencies
+        id: npm-audit
+        run: |
+          npm audit --audit-level=high --json > npm-audit.json 2>&1 || true
+          VULN_COUNT=$(jq '.metadata.vulnerabilities | (.high // 0) + (.critical // 0)' npm-audit.json 2>/dev/null || echo "0")
+          echo "high-critical-count=${VULN_COUNT}" >> "$GITHUB_OUTPUT"
+        continue-on-error: true
+
+      - name: Check for outdated packages
+        id: outdated
+        run: |
+          npm outdated --json > npm-outdated.json 2>&1 || true
+          OUTDATED_COUNT=$(jq 'length' npm-outdated.json 2>/dev/null || echo "0")
+          echo "outdated-count=${OUTDATED_COUNT}" >> "$GITHUB_OUTPUT"
+        continue-on-error: true
+
+      - name: Create dependency report issue
+        if: >
+          steps.npm-audit.outputs.high-critical-count != '0' ||
+          steps.outdated.outputs.outdated-count != '0'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const vulnCount = '${{ steps.npm-audit.outputs.high-critical-count }}';
+            const outdatedCount = '${{ steps.outdated.outputs.outdated-count }}';
+            const today = new Date().toISOString().split('T')[0];
+
+            const existingIssues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: 'dependencies,automated',
+              state: 'open',
+            });
+
+            const title = `[Automated] Dependency report — ${today}`;
+            const body = [
+              '## Weekly Dependency Report',
+              '',
+              `**Date:** ${today}`,
+              `**High/Critical vulnerabilities:** ${vulnCount}`,
+              `**Outdated packages:** ${outdatedCount}`,
+              '',
+              '### Action required',
+              '',
+              vulnCount !== '0'
+                ? `- [ ] Review and fix **${vulnCount}** high/critical npm vulnerabilities`
+                : '- No high/critical vulnerabilities found',
+              outdatedCount !== '0'
+                ? `- [ ] Review **${outdatedCount}** outdated npm packages`
+                : '- All packages up to date',
+              '',
+              '_This issue was created automatically by the scheduled maintenance workflow._',
+            ].join('\n');
+
+            if (existingIssues.data.length === 0) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['dependencies', 'automated'],
+              });
+            } else {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existingIssues.data[0].number,
+                title,
+                body,
+              });
+            }

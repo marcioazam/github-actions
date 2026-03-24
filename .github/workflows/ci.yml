@@ -1,0 +1,687 @@
+# ============================================================
+# Reusable CI Workflow — State of the Art 2026
+# Usage: jobs.<job>.uses: ./.github/workflows/ci.yml@main
+#        with: { node-version: '22', enable-test: true, ... }
+# ============================================================
+
+name: CI
+
+on:
+  workflow_call:
+    inputs:
+      # ── Runtime versions ──────────────────────────────────
+      node-version:
+        description: "Node.js version (e.g. '22'). Empty = skip Node setup."
+        type: string
+        default: ""
+      python-version:
+        description: "Python version (e.g. '3.12'). Empty = skip Python setup."
+        type: string
+        default: ""
+      go-version:
+        description: "Go version (e.g. '1.22'). Empty = skip Go setup."
+        type: string
+        default: ""
+      java-version:
+        description: "Java version (e.g. '21'). Empty = skip Java setup."
+        type: string
+        default: ""
+
+      # ── Working directory ─────────────────────────────────
+      working-directory:
+        description: "Root directory for all job steps."
+        type: string
+        default: "."
+
+      # ── Feature toggles ───────────────────────────────────
+      enable-lint:
+        description: "Run the lint job."
+        type: boolean
+        default: true
+      enable-test:
+        description: "Run the test matrix job."
+        type: boolean
+        default: true
+      enable-build:
+        description: "Run the build + SBOM job."
+        type: boolean
+        default: true
+      enable-security-scan:
+        description: "Run Trivy filesystem scan inside the build job."
+        type: boolean
+        default: true
+
+      # ── Artifacts ─────────────────────────────────────────
+      artifact-name:
+        description: "Name used for the uploaded build artifact."
+        type: string
+        default: "build-artifact"
+
+      # ── Cache ─────────────────────────────────────────────
+      cache-dependency-path:
+        description: >
+          Custom glob for hashing cache keys.
+          Defaults per language: package-lock.json, requirements*.txt,
+          go.sum, **/pom.xml / **/build.gradle*.
+        type: string
+        default: ""
+
+    secrets:
+      inherit: true # All caller secrets are forwarded automatically.
+
+# ── Concurrency: cancel superseded runs on the same ref ──────
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# ── Baseline permissions (read-only) ─────────────────────────
+permissions:
+  contents: read
+  security-events: write # required for SARIF / code-scanning uploads
+  actions: read
+
+# ─────────────────────────────────────────────────────────────
+# JOBS
+# ─────────────────────────────────────────────────────────────
+
+jobs:
+  # ============================================================
+  # 1. LINT
+  # ============================================================
+  lint:
+    name: Lint
+    if: ${{ inputs.enable-lint }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+      # ── Supply-chain hardening ───────────────────────────
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # required for incremental linters
+
+      # ── Node / JavaScript / TypeScript ───────────────────
+      - name: Setup Node.js ${{ inputs.node-version }}
+        if: ${{ inputs.node-version != '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: >-
+            ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || 'package-lock.json' }}
+
+      - name: Install Node dependencies
+        if: ${{ inputs.node-version != '' }}
+        run: npm ci --prefer-offline
+
+      - name: ESLint
+        if: ${{ inputs.node-version != '' }}
+        run: |
+          if [ -f ".eslintrc*" ] || [ -f "eslint.config.*" ]; then
+            npx eslint . \
+              --max-warnings 0 \
+              --format @microsoft/eslint-formatter-sarif \
+              --output-file eslint-results.sarif || true
+            npx eslint . --max-warnings 0
+          else
+            echo "No ESLint config found — skipping."
+          fi
+
+      - name: Upload ESLint SARIF
+        if: ${{ inputs.node-version != '' && always() }}
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: ${{ inputs.working-directory }}/eslint-results.sarif
+          category: eslint
+
+      - name: Prettier (format check)
+        if: ${{ inputs.node-version != '' }}
+        run: |
+          if npx prettier --version &>/dev/null 2>&1; then
+            npx prettier --check .
+          else
+            echo "Prettier not installed — skipping."
+          fi
+
+      # ── Python ───────────────────────────────────────────
+      - name: Setup Python ${{ inputs.python-version }}
+        if: ${{ inputs.python-version != '' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+          cache-dependency-path: >-
+            ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || 'requirements*.txt' }}
+
+      - name: Install Ruff
+        if: ${{ inputs.python-version != '' }}
+        run: pip install --quiet ruff
+
+      - name: Ruff (lint + format check)
+        if: ${{ inputs.python-version != '' }}
+        run: |
+          ruff check . --output-format github
+          ruff format --check .
+
+      # ── Go ───────────────────────────────────────────────
+      - name: Setup Go ${{ inputs.go-version }}
+        if: ${{ inputs.go-version != '' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: >-
+            ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || 'go.sum' }}
+
+      - name: golangci-lint
+        if: ${{ inputs.go-version != '' }}
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+          working-directory: ${{ inputs.working-directory }}
+          args: --timeout 5m --out-format github-actions
+
+      # ── Java ─────────────────────────────────────────────
+      - name: Setup Java ${{ inputs.java-version }}
+        if: ${{ inputs.java-version != '' }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ inputs.java-version }}
+          distribution: temurin
+          cache: maven
+
+      - name: Cache Gradle packages
+        if: ${{ inputs.java-version != '' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Checkstyle (Maven)
+        if: ${{ inputs.java-version != '' }}
+        run: |
+          if [ -f "pom.xml" ]; then
+            mvn --batch-mode checkstyle:check -q
+          fi
+
+      - name: Checkstyle (Gradle)
+        if: ${{ inputs.java-version != '' }}
+        run: |
+          if [ -f "gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew checkstyleMain checkstyleTest --continue
+          fi
+
+      # ── Job summary ──────────────────────────────────────
+      - name: Write lint summary
+        if: always()
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          ## Lint Results
+
+          | Linter         | Language        | Status                  |
+          |----------------|-----------------|-------------------------|
+          | ESLint         | JavaScript/TS   | ${{ inputs.node-version != '' && 'ran' || 'skipped (no version)' }} |
+          | Prettier       | JavaScript/TS   | ${{ inputs.node-version != '' && 'ran' || 'skipped (no version)' }} |
+          | Ruff           | Python          | ${{ inputs.python-version != '' && 'ran' || 'skipped (no version)' }} |
+          | golangci-lint  | Go              | ${{ inputs.go-version != '' && 'ran' || 'skipped (no version)' }} |
+          | Checkstyle     | Java            | ${{ inputs.java-version != '' && 'ran' || 'skipped (no version)' }} |
+          SUMMARY
+
+  # ============================================================
+  # 2. TEST (matrix: OS x language versions)
+  # ============================================================
+  test:
+    name: Test / ${{ matrix.os }} / ${{ matrix.lang-version }}
+    if: ${{ inputs.enable-test }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        lang-version:
+          - ${{ inputs.node-version }}
+          - ${{ inputs.python-version }}
+          - ${{ inputs.go-version }}
+          - ${{ inputs.java-version }}
+        exclude:
+          # Skip matrix cells where no version was requested
+          - lang-version: ""
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── Detect active language ────────────────────────────
+      - name: Detect language for this matrix cell
+        id: lang
+        shell: bash
+        run: |
+          # Resolve which language this matrix cell belongs to by
+          # comparing lang-version against each requested version.
+          IS_NODE=false; IS_PYTHON=false; IS_GO=false; IS_JAVA=false
+          VERSION="${{ matrix.lang-version }}"
+          [[ "$VERSION" == "${{ inputs.node-version }}"   && "$VERSION" != "" ]] && IS_NODE=true
+          [[ "$VERSION" == "${{ inputs.python-version }}" && "$VERSION" != "" ]] && IS_PYTHON=true
+          [[ "$VERSION" == "${{ inputs.go-version }}"     && "$VERSION" != "" ]] && IS_GO=true
+          [[ "$VERSION" == "${{ inputs.java-version }}"   && "$VERSION" != "" ]] && IS_JAVA=true
+          echo "is-node=$IS_NODE"     >> "$GITHUB_OUTPUT"
+          echo "is-python=$IS_PYTHON" >> "$GITHUB_OUTPUT"
+          echo "is-go=$IS_GO"         >> "$GITHUB_OUTPUT"
+          echo "is-java=$IS_JAVA"     >> "$GITHUB_OUTPUT"
+
+      # ── Node setup + test ─────────────────────────────────
+      - name: Setup Node.js ${{ matrix.lang-version }}
+        if: ${{ steps.lang.outputs.is-node == 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.lang-version }}
+          cache: npm
+          cache-dependency-path: >-
+            ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || 'package-lock.json' }}
+
+      - name: Install Node dependencies
+        if: ${{ steps.lang.outputs.is-node == 'true' }}
+        run: npm ci --prefer-offline
+
+      - name: Run Node tests (with coverage)
+        if: ${{ steps.lang.outputs.is-node == 'true' }}
+        run: |
+          npm test -- \
+            --coverage \
+            --coverageDirectory coverage \
+            --coverageReporters lcov text
+
+      # ── Python setup + test ───────────────────────────────
+      - name: Setup Python ${{ matrix.lang-version }}
+        if: ${{ steps.lang.outputs.is-python == 'true' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.lang-version }}
+          cache: pip
+          cache-dependency-path: >-
+            ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || 'requirements*.txt' }}
+
+      - name: Install Python dependencies
+        if: ${{ steps.lang.outputs.is-python == 'true' }}
+        run: |
+          pip install --quiet --upgrade pip
+          if [ -f "pyproject.toml" ]; then
+            pip install --quiet ".[dev,test]"
+          elif [ -f "requirements-dev.txt" ]; then
+            pip install --quiet -r requirements-dev.txt
+          elif [ -f "requirements.txt" ]; then
+            pip install --quiet -r requirements.txt pytest pytest-cov
+          else
+            pip install --quiet pytest pytest-cov
+          fi
+
+      - name: Run Python tests (with coverage)
+        if: ${{ steps.lang.outputs.is-python == 'true' }}
+        run: |
+          pytest \
+            --cov=. \
+            --cov-report=lcov:coverage/lcov.info \
+            --cov-report=term-missing \
+            --junitxml=test-results/junit.xml \
+            -q
+
+      # ── Go setup + test ───────────────────────────────────
+      - name: Setup Go ${{ matrix.lang-version }}
+        if: ${{ steps.lang.outputs.is-go == 'true' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.lang-version }}
+          cache-dependency-path: >-
+            ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || 'go.sum' }}
+
+      - name: Run Go tests (with coverage)
+        if: ${{ steps.lang.outputs.is-go == 'true' }}
+        run: |
+          mkdir -p coverage
+          go test ./... \
+            -race \
+            -coverprofile=coverage/coverage.out \
+            -covermode=atomic \
+            -v 2>&1 | tee test-results/go-test.log
+          go tool cover -func=coverage/coverage.out
+
+      # ── Java setup + test ─────────────────────────────────
+      - name: Setup Java ${{ matrix.lang-version }}
+        if: ${{ steps.lang.outputs.is-java == 'true' }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ matrix.lang-version }}
+          distribution: temurin
+          cache: maven
+
+      - name: Cache Gradle packages
+        if: ${{ steps.lang.outputs.is-java == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Run Java tests — Maven
+        if: ${{ steps.lang.outputs.is-java == 'true' }}
+        run: |
+          if [ -f "pom.xml" ]; then
+            mvn --batch-mode test \
+              -Dsurefire.useFile=false \
+              -Djacoco.output=lcov
+          fi
+
+      - name: Run Java tests — Gradle
+        if: ${{ steps.lang.outputs.is-java == 'true' }}
+        run: |
+          if [ -f "gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew test jacocoTestReport --continue
+          fi
+
+      # ── Coverage upload (Codecov) ─────────────────────────
+      - name: Upload coverage to Codecov
+        if: ${{ runner.os == 'Linux' && always() }}
+        uses: codecov/codecov-action@v4
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          directory: ${{ inputs.working-directory }}/coverage
+          flags: >-
+            os-${{ matrix.os }},lang-${{ matrix.lang-version }}
+          name: >-
+            ${{ matrix.os }}-${{ matrix.lang-version }}
+          fail_ci_if_error: false
+          verbose: false
+
+      # ── Test results artifact ─────────────────────────────
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.os }}-${{ matrix.lang-version }}
+          path: ${{ inputs.working-directory }}/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # ── Job summary ───────────────────────────────────────
+      - name: Write test summary
+        if: always()
+        shell: bash
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<SUMMARY
+          ## Test Results — ${{ matrix.os }} / ${{ matrix.lang-version }}
+
+          | Property        | Value                            |
+          |-----------------|----------------------------------|
+          | OS              | \`${{ matrix.os }}\`             |
+          | Language        | \`${{ matrix.lang-version }}\`   |
+          | Coverage dir    | \`${{ inputs.working-directory }}/coverage\` |
+          | Node active     | ${{ steps.lang.outputs.is-node }}    |
+          | Python active   | ${{ steps.lang.outputs.is-python }}  |
+          | Go active       | ${{ steps.lang.outputs.is-go }}      |
+          | Java active     | ${{ steps.lang.outputs.is-java }}    |
+          SUMMARY
+
+  # ============================================================
+  # 3. BUILD + SBOM + SECURITY SCAN
+  # ============================================================
+  build:
+    name: Build
+    if: ${{ inputs.enable-build }}
+    needs: [lint, test]
+    # Allow build to proceed even if lint/test were skipped
+    # (GitHub treats a skipped job as successful in needs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # SBOM / container push (if needed)
+      security-events: write
+      id-token: write # SLSA provenance attestation
+      attestations: write # actions/attest-build-provenance
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ── Node setup + build ───────────────────────────────
+      - name: Setup Node.js ${{ inputs.node-version }}
+        if: ${{ inputs.node-version != '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: >-
+            ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || 'package-lock.json' }}
+
+      - name: Install Node dependencies
+        if: ${{ inputs.node-version != '' }}
+        run: npm ci --prefer-offline
+
+      - name: Build (Node)
+        if: ${{ inputs.node-version != '' }}
+        run: |
+          if [ -f "package.json" ] && jq -e '.scripts.build' package.json &>/dev/null; then
+            npm run build
+          else
+            echo "No build script in package.json — skipping Node build step."
+          fi
+
+      # ── Python setup + build ─────────────────────────────
+      - name: Setup Python ${{ inputs.python-version }}
+        if: ${{ inputs.python-version != '' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+          cache-dependency-path: >-
+            ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || 'requirements*.txt' }}
+
+      - name: Build Python wheel / sdist
+        if: ${{ inputs.python-version != '' }}
+        run: |
+          pip install --quiet --upgrade pip build
+          if [ -f "pyproject.toml" ] || [ -f "setup.py" ] || [ -f "setup.cfg" ]; then
+            python -m build --outdir dist/
+          else
+            echo "No Python package definition found — skipping Python build step."
+          fi
+
+      # ── Go setup + build ─────────────────────────────────
+      - name: Setup Go ${{ inputs.go-version }}
+        if: ${{ inputs.go-version != '' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: >-
+            ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || 'go.sum' }}
+
+      - name: Build (Go)
+        if: ${{ inputs.go-version != '' }}
+        run: |
+          mkdir -p dist
+          go build -v -trimpath -ldflags="-s -w" -o dist/ ./...
+
+      # ── Java setup + build ───────────────────────────────
+      - name: Setup Java ${{ inputs.java-version }}
+        if: ${{ inputs.java-version != '' }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ inputs.java-version }}
+          distribution: temurin
+          cache: maven
+
+      - name: Cache Gradle packages
+        if: ${{ inputs.java-version != '' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Build (Maven)
+        if: ${{ inputs.java-version != '' }}
+        run: |
+          if [ -f "pom.xml" ]; then
+            mvn --batch-mode package -DskipTests -q
+          fi
+
+      - name: Build (Gradle)
+        if: ${{ inputs.java-version != '' }}
+        run: |
+          if [ -f "gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew assemble -x test
+          fi
+
+      # ── Security scan (Trivy) ────────────────────────────
+      - name: Trivy filesystem scan
+        if: ${{ inputs.enable-security-scan }}
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.working-directory }}
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          format: sarif
+          output: trivy-results.sarif
+          ignore-unfixed: true
+
+      - name: Upload Trivy SARIF
+        if: ${{ inputs.enable-security-scan && always() }}
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-fs
+
+      # ── SBOM generation ──────────────────────────────────
+      - name: Generate SBOM (CycloneDX + SPDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: ${{ inputs.working-directory }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+
+      - name: Generate SBOM — CycloneDX format
+        uses: anchore/sbom-action@v0
+        with:
+          path: ${{ inputs.working-directory }}
+          format: cyclonedx-json
+          output-file: sbom.cyclonedx.json
+          upload-artifact: false
+
+      # ── SLSA provenance attestation ──────────────────────
+      - name: Attest build provenance (SLSA L2)
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: |
+            ${{ inputs.working-directory }}/dist/**
+            ${{ inputs.working-directory }}/build/**
+            ${{ inputs.working-directory }}/*.jar
+            ${{ inputs.working-directory }}/*.whl
+            ${{ inputs.working-directory }}/*.tar.gz
+
+      # ── Upload build artifact ─────────────────────────────
+      - name: Bundle artifacts
+        run: |
+          mkdir -p _upload
+          # Collect build outputs from any language that ran
+          for dir in dist build target; do
+            [ -d "$dir" ] && cp -r "$dir" "_upload/$dir" || true
+          done
+          # Include SBOMs
+          cp sbom.spdx.json sbom.cyclonedx.json _upload/ 2>/dev/null || true
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ inputs.working-directory }}/_upload/
+          retention-days: 30
+          if-no-files-found: warn
+          compression-level: 9
+
+      - name: Upload SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ inputs.artifact-name }}
+          path: |
+            ${{ inputs.working-directory }}/sbom.spdx.json
+            ${{ inputs.working-directory }}/sbom.cyclonedx.json
+          retention-days: 90
+          if-no-files-found: ignore
+
+      # ── Job summary ───────────────────────────────────────
+      - name: Write build summary
+        if: always()
+        run: |
+          # Compute sizes for the summary table
+          DIST_SIZE="n/a"
+          SBOM_SPDX_SIZE="n/a"
+          SBOM_CDX_SIZE="n/a"
+          [ -d "dist"               ] && DIST_SIZE="$(du -sh dist | cut -f1)"
+          [ -f "sbom.spdx.json"     ] && SBOM_SPDX_SIZE="$(du -sh sbom.spdx.json | cut -f1)"
+          [ -f "sbom.cyclonedx.json"] && SBOM_CDX_SIZE="$(du -sh sbom.cyclonedx.json | cut -f1)"
+
+          cat >> "$GITHUB_STEP_SUMMARY" <<SUMMARY
+          ## Build Results
+
+          | Property            | Value                                          |
+          |---------------------|------------------------------------------------|
+          | Artifact name       | \`${{ inputs.artifact-name }}\`                |
+          | Working directory   | \`${{ inputs.working-directory }}\`            |
+          | Security scan       | ${{ inputs.enable-security-scan && 'enabled' || 'disabled' }} |
+          | dist/ size          | ${DIST_SIZE}                                   |
+          | SBOM (SPDX)         | ${SBOM_SPDX_SIZE}                              |
+          | SBOM (CycloneDX)    | ${SBOM_CDX_SIZE}                               |
+          | SLSA provenance     | ${{ github.event_name != 'pull_request' && 'attested' || 'skipped on PR' }} |
+          SUMMARY

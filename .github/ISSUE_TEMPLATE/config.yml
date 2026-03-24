@@ -1,0 +1,22 @@
+blank_issues_enabled: false
+
+contact_links:
+  - name: GitHub Discussions — Q&A
+    url: https://github.com/orgs/community/discussions
+    about: |
+      Ask general questions, share ideas, or start a conversation. Use Discussions for anything that is not a confirmed bug or concrete feature request.
+
+  - name: Documentation
+    url: https://docs.github.com/en/actions
+    about: |
+      Read the official documentation before opening an issue. Many common questions are answered there.
+
+  - name: Community Support
+    url: https://github.community
+    about: |
+      For general GitHub Actions help and community support, visit the GitHub Community Forum.
+
+  - name: Security Vulnerability
+    url: https://github.com/orgs/community/discussions/categories/actions-and-packages
+    about: |
+      Do NOT report security vulnerabilities via GitHub Issues. Please read our SECURITY.md and follow the responsible disclosure process.

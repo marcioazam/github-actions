@@ -1,0 +1,993 @@
+# ============================================================
+# Reusable Release Workflow — State of the Art 2026
+# Supports: npm, PyPI, Docker (GHCR + DockerHub), GitHub Releases
+# Security: Sigstore/cosign signing, SLSA provenance, SBOM
+# ============================================================
+name: release
+
+on:
+  workflow_call:
+    inputs:
+      release-type:
+        description: "Release type: major, minor, patch, or auto (detect from conventional commits)"
+        type: string
+        default: auto
+        required: false
+      enable-changelog:
+        description: "Generate and commit CHANGELOG.md"
+        type: boolean
+        default: true
+        required: false
+      enable-github-release:
+        description: "Create a GitHub Release with assets"
+        type: boolean
+        default: true
+        required: false
+      enable-npm-publish:
+        description: "Publish package to npm registry"
+        type: boolean
+        default: false
+        required: false
+      enable-pypi-publish:
+        description: "Publish package to PyPI via OIDC trusted publisher"
+        type: boolean
+        default: false
+        required: false
+      enable-docker-publish:
+        description: "Build and push multi-arch Docker image"
+        type: boolean
+        default: false
+        required: false
+      enable-attestation:
+        description: "Sign artifacts with Sigstore/cosign and generate SLSA provenance"
+        type: boolean
+        default: true
+        required: false
+      registry-url:
+        description: "npm registry URL"
+        type: string
+        default: "https://registry.npmjs.org"
+        required: false
+      docker-registry:
+        description: "Additional Docker registry (e.g. docker.io). GHCR is always included."
+        type: string
+        default: "docker.io"
+        required: false
+      docker-image-name:
+        description: "Docker image name without registry prefix (e.g. myorg/myapp)"
+        type: string
+        default: "${{ github.repository }}"
+        required: false
+      pre-release:
+        description: "Mark the GitHub Release as a pre-release"
+        type: boolean
+        default: false
+        required: false
+
+    secrets:
+      NPM_TOKEN:
+        description: "npm authentication token"
+        required: false
+      PYPI_TOKEN:
+        description: "PyPI API token (fallback if OIDC trusted publisher is not configured)"
+        required: false
+      DOCKER_USERNAME:
+        description: "Docker Hub username"
+        required: false
+      DOCKER_PASSWORD:
+        description: "Docker Hub password or access token"
+        required: false
+
+    outputs:
+      version:
+        description: "The new semver version string (e.g. 1.4.2)"
+        value: ${{ jobs.version-bump.outputs.version }}
+      tag:
+        description: "The new git tag (e.g. v1.4.2)"
+        value: ${{ jobs.version-bump.outputs.tag }}
+      release-url:
+        description: "URL of the created GitHub Release"
+        value: ${{ jobs.github-release.outputs.release-url }}
+
+# Prevent concurrent releases on the same branch
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+
+env:
+  FORCE_COLOR: "1"
+
+# ============================================================
+# JOB 1 — VERSION BUMP
+# Compute next semver from conventional commits, update manifests
+# ============================================================
+jobs:
+  version-bump:
+    name: Version Bump
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.semver.outputs.version }}
+      tag: ${{ steps.semver.outputs.tag }}
+      previous-tag: ${{ steps.semver.outputs.previous-tag }}
+      has-npm: ${{ steps.detect-manifests.outputs.has-npm }}
+      has-python: ${{ steps.detect-manifests.outputs.has-python }}
+      has-docker: ${{ steps.detect-manifests.outputs.has-docker }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Detect project manifests
+        id: detect-manifests
+        run: |
+          has_npm=false
+          has_python=false
+          has_docker=false
+          [[ -f package.json ]]                   && has_npm=true
+          [[ -f pyproject.toml || -f setup.py ]]  && has_python=true
+          [[ -f Dockerfile ]]                      && has_docker=true
+          echo "has-npm=$has_npm"       >> "$GITHUB_OUTPUT"
+          echo "has-python=$has_python" >> "$GITHUB_OUTPUT"
+          echo "has-docker=$has_docker" >> "$GITHUB_OUTPUT"
+
+      - name: Compute next version (conventional commits)
+        id: semver
+        env:
+          RELEASE_TYPE: ${{ inputs.release-type }}
+        run: |
+          set -euo pipefail
+
+          # Resolve the latest semver tag
+          PREV_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' \
+            | sort -V | tail -n1 || true)
+          PREV_TAG=${PREV_TAG:-v0.0.0}
+          echo "Previous tag: $PREV_TAG"
+
+          # Strip leading 'v'
+          PREV_VER=${PREV_TAG#v}
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$PREV_VER"
+
+          if [[ "$RELEASE_TYPE" == "auto" ]]; then
+            # Inspect commit messages since last tag
+            COMMITS=$(git log "${PREV_TAG}..HEAD" --pretty=format:"%s" 2>/dev/null || true)
+
+            BUMP="patch"
+            if echo "$COMMITS" | grep -qE "^(feat|feature)(\(.+\))?!:|BREAKING CHANGE"; then
+              BUMP="major"
+            elif echo "$COMMITS" | grep -qE "^(feat|feature)(\(.+\))?:"; then
+              BUMP="minor"
+            fi
+            RELEASE_TYPE="$BUMP"
+          fi
+
+          case "$RELEASE_TYPE" in
+            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0          ;;
+            patch) PATCH=$((PATCH + 1))                    ;;
+            *)
+              echo "::error::Unknown release-type '$RELEASE_TYPE'. Use major|minor|patch|auto."
+              exit 1
+              ;;
+          esac
+
+          NEW_VER="${MAJOR}.${MINOR}.${PATCH}"
+          NEW_TAG="v${NEW_VER}"
+
+          echo "version=$NEW_VER"    >> "$GITHUB_OUTPUT"
+          echo "tag=$NEW_TAG"        >> "$GITHUB_OUTPUT"
+          echo "previous-tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+          echo "::notice::Bumping $PREV_TAG → $NEW_TAG (strategy: $RELEASE_TYPE)"
+
+      - name: Bump version in package.json
+        if: steps.detect-manifests.outputs.has-npm == 'true'
+        env:
+          NEW_VER: ${{ steps.semver.outputs.version }}
+        run: |
+          npm version "$NEW_VER" --no-git-tag-version --allow-same-version
+          echo "package.json updated to $NEW_VER"
+
+      - name: Bump version in pyproject.toml / setup.py
+        if: steps.detect-manifests.outputs.has-python == 'true'
+        env:
+          NEW_VER: ${{ steps.semver.outputs.version }}
+        run: |
+          if [[ -f pyproject.toml ]]; then
+            # Handles both PEP 517 [project] and [tool.poetry] tables
+            sed -i -E "s/^(version\s*=\s*[\"'])[^\"']+([\"'])/\1${NEW_VER}\2/" pyproject.toml
+            grep -E "^version" pyproject.toml | head -1
+          fi
+          if [[ -f setup.py ]]; then
+            sed -i -E "s/(version=['\"])[^'\"]+(['\"])/\1${NEW_VER}\2/" setup.py
+          fi
+
+      - name: Commit version bump
+        env:
+          NEW_VER: ${{ steps.semver.outputs.version }}
+          NEW_TAG: ${{ steps.semver.outputs.tag }}
+        run: |
+          git add -A
+          # Only commit if there are staged changes
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): bump version to ${NEW_VER} [skip ci]"
+          fi
+          git tag -a "${NEW_TAG}" -m "Release ${NEW_TAG}"
+          git push origin HEAD --follow-tags
+
+      - name: Upload version artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-version
+          path: |
+            package.json
+            pyproject.toml
+            setup.py
+          if-no-files-found: ignore
+          retention-days: 1
+
+  # ============================================================
+  # JOB 2 — CHANGELOG
+  # Generate CHANGELOG.md using git-cliff
+  # ============================================================
+  changelog:
+    name: Generate Changelog
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: [version-bump]
+    if: inputs.enable-changelog
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            github-releases.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.version-bump.outputs.tag }}
+
+      - name: Install git-cliff
+        uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff@2
+
+      - name: Generate CHANGELOG.md
+        env:
+          NEW_TAG: ${{ needs.version-bump.outputs.tag }}
+          PREV_TAG: ${{ needs.version-bump.outputs.previous-tag }}
+        run: |
+          # Full changelog (all history)
+          git-cliff --output CHANGELOG.md --tag "$NEW_TAG"
+
+          # Excerpt for this release (used in GitHub Release body)
+          git-cliff \
+            --unreleased \
+            --tag "$NEW_TAG" \
+            --strip header \
+            --output release-notes.md
+
+          echo "--- CHANGELOG excerpt ---"
+          cat release-notes.md
+
+      - name: Commit and push CHANGELOG.md
+        env:
+          NEW_TAG: ${{ needs.version-bump.outputs.tag }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          if ! git diff --cached --quiet; then
+            git commit -m "docs(changelog): update for ${NEW_TAG} [skip ci]"
+            git push origin HEAD
+          fi
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 1
+
+  # ============================================================
+  # JOB 3 — BUILD ARTIFACTS
+  # Build npm tarball, Python wheel/sdist, Docker image layers
+  # ============================================================
+  build-artifacts:
+    name: Build Artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [version-bump]
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            registry.npmjs.org:443
+            pypi.org:443
+            files.pythonhosted.org:443
+            ghcr.io:443
+            auth.docker.io:443
+            registry-1.docker.io:443
+            production.cloudflare.docker.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version-bump.outputs.tag }}
+
+      # ---- npm ----
+      - name: Set up Node.js
+        if: needs.version-bump.outputs.has-npm == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Install npm dependencies
+        if: needs.version-bump.outputs.has-npm == 'true'
+        run: npm ci --ignore-scripts
+
+      - name: Build npm package
+        if: needs.version-bump.outputs.has-npm == 'true'
+        run: |
+          npm run build --if-present
+          npm pack --pack-destination dist/npm/
+          echo "NPM_TARBALL=$(ls dist/npm/*.tgz)" >> "$GITHUB_ENV"
+
+      # ---- Python ----
+      - name: Set up Python
+        if: needs.version-bump.outputs.has-python == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Build Python distributions
+        if: needs.version-bump.outputs.has-python == 'true'
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist/python/
+          ls -lh dist/python/
+
+      # ---- SBOM ----
+      - name: Generate SBOM (CycloneDX + SPDX)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
+            | sh -s -- -b /usr/local/bin v1.4.1
+          syft . -o cyclonedx-json=dist/sbom-cyclonedx.json
+          syft . -o spdx-json=dist/sbom-spdx.json
+          echo "SBOM generated."
+
+      # ---- Docker image layers cache ----
+      - name: Set up QEMU
+        if: needs.version-bump.outputs.has-docker == 'true' && inputs.enable-docker-publish
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        if: needs.version-bump.outputs.has-docker == 'true' && inputs.enable-docker-publish
+        uses: docker/setup-buildx-action@v3
+        with:
+          install: true
+
+      - name: Cache Docker layers
+        if: needs.version-bump.outputs.has-docker == 'true' && inputs.enable-docker-publish
+        uses: actions/cache@v4
+        with:
+          path: /tmp/.buildx-cache
+          key: ${{ runner.os }}-buildx-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-buildx-
+
+      - name: Build Docker image (no push, for signing)
+        if: needs.version-bump.outputs.has-docker == 'true' && inputs.enable-docker-publish
+        uses: docker/build-push-action@v6
+        id: docker-build-local
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: |
+            ghcr.io/${{ inputs.docker-image-name }}:${{ needs.version-bump.outputs.version }}
+            ghcr.io/${{ inputs.docker-image-name }}:latest
+          cache-from: type=local,src=/tmp/.buildx-cache
+          cache-to: type=local,dest=/tmp/.buildx-cache-new,mode=max
+          outputs: type=docker,dest=dist/docker-image.tar
+
+      - name: Move Docker layer cache
+        if: needs.version-bump.outputs.has-docker == 'true' && inputs.enable-docker-publish
+        run: |
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-artifacts
+          path: dist/
+          retention-days: 1
+
+  # ============================================================
+  # JOB 4 — SIGN ARTIFACTS
+  # Sigstore/cosign signing + SLSA provenance attestation
+  # ============================================================
+  sign-artifacts:
+    name: Sign Artifacts & SLSA Provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [version-bump, build-artifacts]
+    if: inputs.enable-attestation
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+            oauth2.sigstore.dev:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version-bump.outputs.tag }}
+
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-artifacts
+          path: dist/
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign artifacts with cosign (keyless / Sigstore)
+        env:
+          COSIGN_YES: "true"
+        run: |
+          for artifact in dist/npm/*.tgz dist/python/*.whl dist/python/*.tar.gz dist/sbom-*.json; do
+            [[ -f "$artifact" ]] || continue
+            echo "Signing: $artifact"
+            cosign sign-blob --yes \
+              --bundle "${artifact}.cosign.bundle" \
+              "$artifact"
+          done
+
+      - name: Generate SLSA provenance for npm tarball
+        if: needs.version-bump.outputs.has-npm == 'true' && inputs.enable-npm-publish
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/npm/*.tgz
+
+      - name: Generate SLSA provenance for Python distributions
+        if: needs.version-bump.outputs.has-python == 'true' && inputs.enable-pypi-publish
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/python/*.whl
+            dist/python/*.tar.gz
+
+      - name: Generate SLSA provenance for SBOM
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/sbom-cyclonedx.json
+            dist/sbom-spdx.json
+
+      - name: Upload signed artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-artifacts
+          path: |
+            dist/
+          retention-days: 1
+
+  # ============================================================
+  # JOB 5 — PUBLISH NPM
+  # Publish to npm with provenance attestation
+  # ============================================================
+  publish-npm:
+    name: Publish to npm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [version-bump, build-artifacts, sign-artifacts]
+    if: >
+      inputs.enable-npm-publish &&
+      needs.version-bump.outputs.has-npm == 'true'
+
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/${{ github.event.repository.name }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            registry.npmjs.org:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version-bump.outputs.tag }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          registry-url: ${{ inputs.registry-url }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build (if needed)
+        run: npm run build --if-present
+
+      - name: Publish to npm with provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          DIST_TAG="latest"
+          if [[ "${{ inputs.pre-release }}" == "true" ]]; then
+            DIST_TAG="next"
+          fi
+          npm publish --provenance --access public --tag "$DIST_TAG"
+          echo "::notice::Published $(node -p "require('./package.json').name")@${{ needs.version-bump.outputs.version }} to npm ($DIST_TAG)"
+
+  # ============================================================
+  # JOB 6 — PUBLISH PYPI
+  # Publish to PyPI via OIDC trusted publishers (no token required)
+  # ============================================================
+  publish-pypi:
+    name: Publish to PyPI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [version-bump, build-artifacts, sign-artifacts]
+    if: >
+      inputs.enable-pypi-publish &&
+      needs.version-bump.outputs.has-python == 'true'
+
+    environment:
+      name: pypi
+      url: https://pypi.org/project/${{ github.event.repository.name }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            upload.pypi.org:443
+            pypi.org:443
+            files.pythonhosted.org:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-artifacts
+          path: dist/
+
+      - name: Publish to PyPI (OIDC trusted publisher)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/python/
+          print-hash: true
+          attestations: true
+          # Falls back to token if OIDC is not configured
+          password: ${{ secrets.PYPI_TOKEN }}
+
+      - name: Annotate success
+        run: |
+          echo "::notice::Published Python distributions to PyPI v${{ needs.version-bump.outputs.version }}"
+
+  # ============================================================
+  # JOB 7 — PUBLISH DOCKER
+  # Multi-arch build (amd64 + arm64), push GHCR + DockerHub, cosign sign
+  # ============================================================
+  publish-docker:
+    name: Publish Docker Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [version-bump, build-artifacts, sign-artifacts]
+    if: >
+      inputs.enable-docker-publish &&
+      needs.version-bump.outputs.has-docker == 'true'
+
+    environment:
+      name: docker
+      url: https://ghcr.io/${{ inputs.docker-image-name }}
+
+    outputs:
+      image-digest: ${{ steps.push.outputs.digest }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            ghcr.io:443
+            auth.docker.io:443
+            registry-1.docker.io:443
+            production.cloudflare.docker.com:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version-bump.outputs.tag }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          install: true
+
+      - name: Restore Docker layer cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/.buildx-cache
+          key: ${{ runner.os }}-buildx-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-buildx-
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: secrets.DOCKER_USERNAME != '' && secrets.DOCKER_PASSWORD != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ inputs.docker-registry }}
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/${{ inputs.docker-image-name }}
+            ${{ inputs.docker-registry != '' && format('{0}/{1}', inputs.docker-registry, inputs.docker-image-name) || '' }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.version-bump.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.version-bump.outputs.version }}
+            type=semver,pattern={{major}},value=${{ needs.version-bump.outputs.version }}
+            type=raw,value=latest,enable=${{ !inputs.pre-release }}
+            type=raw,value=edge,enable=${{ inputs.pre-release }}
+            type=sha,prefix=sha-,format=short
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.version-bump.outputs.version }}
+
+      - name: Build and push multi-arch Docker image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=local,src=/tmp/.buildx-cache
+          cache-to: type=local,dest=/tmp/.buildx-cache-new,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: Move Docker layer cache
+        run: |
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+
+      - name: Install cosign
+        if: inputs.enable-attestation
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign Docker image with cosign (keyless)
+        if: inputs.enable-attestation
+        env:
+          COSIGN_YES: "true"
+        run: |
+          IMAGE_DIGEST="${{ steps.push.outputs.digest }}"
+          for tag in $(echo "${{ steps.meta.outputs.tags }}" | tr '\n' ' '); do
+            echo "Signing: ${tag}@${IMAGE_DIGEST}"
+            cosign sign --yes "${tag}@${IMAGE_DIGEST}"
+          done
+
+      - name: Generate SLSA provenance for Docker image
+        if: inputs.enable-attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ inputs.docker-image-name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Annotate success
+        run: |
+          echo "::notice::Docker image pushed — digest: ${{ steps.push.outputs.digest }}"
+
+  # ============================================================
+  # JOB 8 — GITHUB RELEASE
+  # Create GitHub Release with assets, changelog excerpt, SBOM
+  # ============================================================
+  github-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs:
+      - version-bump
+      - changelog
+      - build-artifacts
+      - sign-artifacts
+    if: >
+      always() &&
+      inputs.enable-github-release &&
+      needs.version-bump.result == 'success' &&
+      needs.build-artifacts.result == 'success' &&
+      (needs.sign-artifacts.result == 'success' || needs.sign-artifacts.result == 'skipped')
+
+    outputs:
+      release-url: ${{ steps.create-release.outputs.html_url }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            uploads.github.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version-bump.outputs.tag }}
+
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-artifacts
+          path: dist/
+
+      - name: Download signed artifacts
+        if: inputs.enable-attestation
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-artifacts
+          path: dist/
+        continue-on-error: true
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: .
+        continue-on-error: true
+
+      - name: Prepare release body
+        id: release-body
+        env:
+          NEW_TAG: ${{ needs.version-bump.outputs.tag }}
+          PREV_TAG: ${{ needs.version-bump.outputs.previous-tag }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          BODY_FILE="release-body.md"
+
+          # Changelog excerpt (generated by git-cliff job)
+          if [[ -f release-notes.md ]]; then
+            cat release-notes.md > "$BODY_FILE"
+          else
+            echo "## Changes" > "$BODY_FILE"
+            git log "${PREV_TAG}..HEAD" \
+              --pretty=format:"- %s ([%h](https://github.com/${REPO}/commit/%H))" \
+              >> "$BODY_FILE" || true
+          fi
+
+          echo ""                                                    >> "$BODY_FILE"
+          echo "---"                                                 >> "$BODY_FILE"
+          echo ""                                                    >> "$BODY_FILE"
+          echo "**Full diff:** [${PREV_TAG}...${NEW_TAG}](https://github.com/${REPO}/compare/${PREV_TAG}...${NEW_TAG})" >> "$BODY_FILE"
+          echo "**Commit:** \`${SHA:0:7}\`"                         >> "$BODY_FILE"
+          echo ""                                                    >> "$BODY_FILE"
+
+          if [[ "${{ inputs.enable-attestation }}" == "true" ]]; then
+            echo "### Verification"                                  >> "$BODY_FILE"
+            echo ""                                                  >> "$BODY_FILE"
+            echo "All artifacts are signed with [Sigstore/cosign](https://sigstore.dev) and include SLSA provenance." >> "$BODY_FILE"
+            echo ""                                                  >> "$BODY_FILE"
+            echo '```bash'                                           >> "$BODY_FILE"
+            echo "# Verify npm tarball"                              >> "$BODY_FILE"
+            echo "cosign verify-blob <tarball> --bundle <tarball>.cosign.bundle" >> "$BODY_FILE"
+            echo ""                                                  >> "$BODY_FILE"
+            echo "# Verify Docker image"                             >> "$BODY_FILE"
+            echo "cosign verify ghcr.io/${{ inputs.docker-image-name }}:${{ needs.version-bump.outputs.version }} \\" >> "$BODY_FILE"
+            echo "  --certificate-identity-regexp '.*' \\"          >> "$BODY_FILE"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com" >> "$BODY_FILE"
+            echo '```'                                               >> "$BODY_FILE"
+          fi
+
+          echo "body-file=$BODY_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Collect release assets
+        id: collect-assets
+        run: |
+          FILES=()
+          for f in dist/npm/*.tgz dist/python/*.whl dist/python/*.tar.gz \
+                   dist/sbom-cyclonedx.json dist/sbom-spdx.json \
+                   dist/*.cosign.bundle; do
+            [[ -f "$f" ]] && FILES+=("$f")
+          done
+          echo "Found ${#FILES[@]} release asset(s)."
+          # Write list to file for upload step
+          printf '%s\n' "${FILES[@]}" > asset-list.txt
+          cat asset-list.txt
+
+      - name: Create GitHub Release
+        id: create-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version-bump.outputs.tag }}
+          name: Release ${{ needs.version-bump.outputs.tag }}
+          body_path: ${{ steps.release-body.outputs.body-file }}
+          prerelease: ${{ inputs.pre-release }}
+          draft: false
+          generate_release_notes: false
+          files: |
+            dist/npm/*.tgz
+            dist/python/*.whl
+            dist/python/*.tar.gz
+            dist/sbom-cyclonedx.json
+            dist/sbom-spdx.json
+            dist/**/*.cosign.bundle
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Annotate release URL
+        run: |
+          echo "::notice::GitHub Release created: ${{ steps.create-release.outputs.url }}"
+
+  # ============================================================
+  # JOB 9 — NOTIFY
+  # Post-release summary notification
+  # ============================================================
+  notify:
+    name: Post-Release Notification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs:
+      - version-bump
+      - changelog
+      - build-artifacts
+      - sign-artifacts
+      - publish-npm
+      - publish-pypi
+      - publish-docker
+      - github-release
+    if: always() && needs.version-bump.result == 'success'
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+
+      - name: Build release summary
+        env:
+          VERSION: ${{ needs.version-bump.outputs.version }}
+          TAG: ${{ needs.version-bump.outputs.tag }}
+          REPO: ${{ github.repository }}
+          RELEASE_URL: ${{ needs.github-release.outputs.release-url }}
+          NPM_STATUS: ${{ needs.publish-npm.result }}
+          PYPI_STATUS: ${{ needs.publish-pypi.result }}
+          DOCKER_STATUS: ${{ needs.publish-docker.result }}
+          RELEASE_STATUS: ${{ needs.github-release.result }}
+          SIGN_STATUS: ${{ needs.sign-artifacts.result }}
+        run: |
+          STATUS_ICON() {
+            case "$1" in
+              success)  echo "✅" ;;
+              skipped)  echo "⏭️"  ;;
+              failure)  echo "❌" ;;
+              cancelled) echo "🚫" ;;
+              *)        echo "❓" ;;
+            esac
+          }
+
+          echo "## Release Summary — ${TAG}" >> "$GITHUB_STEP_SUMMARY"
+          echo ""                             >> "$GITHUB_STEP_SUMMARY"
+          echo "| Step | Status |"            >> "$GITHUB_STEP_SUMMARY"
+          echo "|------|--------|"            >> "$GITHUB_STEP_SUMMARY"
+          echo "| GitHub Release | $(STATUS_ICON "$RELEASE_STATUS") ${RELEASE_STATUS} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Artifact Signing | $(STATUS_ICON "$SIGN_STATUS") ${SIGN_STATUS} |"     >> "$GITHUB_STEP_SUMMARY"
+          echo "| npm Publish | $(STATUS_ICON "$NPM_STATUS") ${NPM_STATUS} |"             >> "$GITHUB_STEP_SUMMARY"
+          echo "| PyPI Publish | $(STATUS_ICON "$PYPI_STATUS") ${PYPI_STATUS} |"         >> "$GITHUB_STEP_SUMMARY"
+          echo "| Docker Publish | $(STATUS_ICON "$DOCKER_STATUS") ${DOCKER_STATUS} |"   >> "$GITHUB_STEP_SUMMARY"
+          echo ""                             >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -n "$RELEASE_URL" ]]; then
+            echo "**Release URL:** ${RELEASE_URL}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo ""                             >> "$GITHUB_STEP_SUMMARY"
+          echo "_Triggered by \`${{ github.actor }}\` on \`${{ github.ref_name }}\`_" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail workflow if any critical job failed
+        if: >
+          needs.version-bump.result == 'failure' ||
+          needs.build-artifacts.result == 'failure' ||
+          (inputs.enable-github-release && needs.github-release.result == 'failure') ||
+          (inputs.enable-npm-publish && needs.publish-npm.result == 'failure') ||
+          (inputs.enable-pypi-publish && needs.publish-pypi.result == 'failure') ||
+          (inputs.enable-docker-publish && needs.publish-docker.result == 'failure')
+        run: |
+          echo "::error::One or more critical release jobs failed. Check individual job logs."
+          exit 1

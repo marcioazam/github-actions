@@ -1,0 +1,207 @@
+name: "Setup Python"
+description: "Composite action for Python setup with uv/poetry/pipenv/pip support, virtualenv creation, dependency caching, and installation."
+
+inputs:
+  python-version:
+    description: "Python version to use (e.g. 3.12, 3.11)."
+    required: false
+    default: "3.12"
+  package-manager:
+    description: "Package manager: pip, uv, poetry, or pipenv. Auto-detected from lockfile/config if omitted."
+    required: false
+    default: ""
+  working-directory:
+    description: "Working directory for all commands."
+    required: false
+    default: "."
+  cache-dependency-path:
+    description: "Path(s) to dependency file(s) for cache key generation. Auto-resolved if omitted."
+    required: false
+    default: ""
+  install-dependencies:
+    description: "Whether to run the dependency install step."
+    required: false
+    default: "true"
+
+outputs:
+  python-version:
+    description: "The resolved Python version that was installed."
+    value: ${{ steps.setup-python.outputs.python-version }}
+  cache-hit:
+    description: "Whether the dependency cache was restored (true/false)."
+    value: ${{ steps.cache-result.outputs.cache-hit }}
+
+runs:
+  using: "composite"
+  steps:
+    # -----------------------------------------------------------------------
+    # 1. Detect the package manager.
+    # -----------------------------------------------------------------------
+    - name: Detect package manager
+      id: detect-pm
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        PM="${{ inputs.package-manager }}"
+
+        if [ -z "$PM" ]; then
+          if [ -f "uv.lock" ] || [ -f "pyproject.toml" ] && grep -q '\[tool.uv\]' pyproject.toml 2>/dev/null; then
+            PM="uv"
+          elif [ -f "poetry.lock" ] || ([ -f "pyproject.toml" ] && grep -q '\[tool.poetry\]' pyproject.toml 2>/dev/null); then
+            PM="poetry"
+          elif [ -f "Pipfile.lock" ] || [ -f "Pipfile" ]; then
+            PM="pipenv"
+          else
+            PM="pip"
+          fi
+        fi
+
+        echo "package-manager=$PM" >> "$GITHUB_OUTPUT"
+        echo "Resolved package manager: $PM"
+
+        # Resolve the dependency file path for cache key generation.
+        CACHE_DEP="${{ inputs.cache-dependency-path }}"
+        if [ -z "$CACHE_DEP" ]; then
+          case "$PM" in
+            uv)     CACHE_DEP="${{ inputs.working-directory }}/uv.lock" ;;
+            poetry) CACHE_DEP="${{ inputs.working-directory }}/poetry.lock" ;;
+            pipenv) CACHE_DEP="${{ inputs.working-directory }}/Pipfile.lock" ;;
+            pip)
+              if [ -f "requirements.txt" ]; then
+                CACHE_DEP="${{ inputs.working-directory }}/requirements.txt"
+              elif [ -f "requirements/*.txt" ]; then
+                CACHE_DEP="${{ inputs.working-directory }}/requirements/*.txt"
+              else
+                CACHE_DEP="${{ inputs.working-directory }}/pyproject.toml"
+              fi
+              ;;
+          esac
+        fi
+        echo "cache-dep=$CACHE_DEP" >> "$GITHUB_OUTPUT"
+
+    # -----------------------------------------------------------------------
+    # 2. Setup Python.  actions/setup-python handles pip and poetry caching natively.
+    #    For uv and pipenv we pass cache: pip as a fallback and manage cache ourselves.
+    # -----------------------------------------------------------------------
+    - name: Setup Python (pip)
+      id: setup-python-pip
+      if: steps.detect-pm.outputs.package-manager == 'pip'
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: "pip"
+        cache-dependency-path: ${{ steps.detect-pm.outputs.cache-dep }}
+
+    - name: Setup Python (poetry)
+      id: setup-python-poetry
+      if: steps.detect-pm.outputs.package-manager == 'poetry'
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: "poetry"
+        cache-dependency-path: ${{ steps.detect-pm.outputs.cache-dep }}
+
+    - name: Setup Python (uv / pipenv)
+      id: setup-python-other
+      if: >
+        steps.detect-pm.outputs.package-manager == 'uv' ||
+        steps.detect-pm.outputs.package-manager == 'pipenv'
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    # -----------------------------------------------------------------------
+    # 3. Install uv (Astral's fast Python package manager).
+    # -----------------------------------------------------------------------
+    - name: Install uv
+      if: steps.detect-pm.outputs.package-manager == 'uv'
+      uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+        cache-dependency-glob: ${{ steps.detect-pm.outputs.cache-dep }}
+
+    # -----------------------------------------------------------------------
+    # 4. Install Poetry.
+    # -----------------------------------------------------------------------
+    - name: Install Poetry
+      if: steps.detect-pm.outputs.package-manager == 'poetry'
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        pip install poetry
+        poetry config virtualenvs.in-project true
+
+    # -----------------------------------------------------------------------
+    # 5. Install Pipenv.
+    # -----------------------------------------------------------------------
+    - name: Install Pipenv
+      if: steps.detect-pm.outputs.package-manager == 'pipenv'
+      shell: bash
+      run: pip install --upgrade pipenv
+
+    # -----------------------------------------------------------------------
+    # 6. Cache virtualenv for pipenv (uv handles its own cache via setup-uv).
+    # -----------------------------------------------------------------------
+    - name: Cache Pipenv virtualenv
+      if: steps.detect-pm.outputs.package-manager == 'pipenv'
+      id: cache-pipenv
+      uses: actions/cache@v4
+      with:
+        path: ~/.local/share/virtualenvs
+        key: ${{ runner.os }}-pipenv-${{ hashFiles(steps.detect-pm.outputs.cache-dep) }}
+        restore-keys: |
+          ${{ runner.os }}-pipenv-
+
+    # -----------------------------------------------------------------------
+    # 7. Unified cache-hit output.
+    # -----------------------------------------------------------------------
+    - name: Capture setup-python
+      id: setup-python
+      shell: bash
+      run: |
+        # Resolve the Python version from whichever setup step ran.
+        PV="${{ steps.setup-python-pip.outputs.python-version || steps.setup-python-poetry.outputs.python-version || steps.setup-python-other.outputs.python-version }}"
+        echo "python-version=$PV" >> "$GITHUB_OUTPUT"
+
+    - name: Capture cache hit
+      id: cache-result
+      shell: bash
+      run: |
+        HIT="${{ steps.setup-python-pip.outputs.cache-hit || steps.setup-python-poetry.outputs.cache-hit || steps.cache-pipenv.outputs.cache-hit || 'false' }}"
+        echo "cache-hit=$HIT" >> "$GITHUB_OUTPUT"
+
+    # -----------------------------------------------------------------------
+    # 8. Install dependencies with a frozen/locked install.
+    # -----------------------------------------------------------------------
+    - name: Install dependencies
+      if: inputs.install-dependencies == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        PM="${{ steps.detect-pm.outputs.package-manager }}"
+        case "$PM" in
+          uv)
+            uv sync --frozen
+            ;;
+          poetry)
+            poetry install --no-interaction --no-root
+            ;;
+          pipenv)
+            pipenv install --deploy --ignore-pipfile
+            ;;
+          pip)
+            python -m venv .venv
+            source .venv/bin/activate
+            pip install --upgrade pip
+            if [ -f "requirements.txt" ]; then
+              pip install -r requirements.txt
+            elif [ -f "pyproject.toml" ]; then
+              pip install -e ".[dev]" 2>/dev/null || pip install -e .
+            else
+              echo "::warning::No requirements.txt or pyproject.toml found; skipping install."
+            fi
+            ;;
+          *)
+            echo "::error::Unsupported package manager: $PM"; exit 1
+            ;;
+        esac

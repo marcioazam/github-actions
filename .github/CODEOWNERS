@@ -1,0 +1,115 @@
+# CODEOWNERS — https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+#
+# Order matters: the LAST matching pattern wins.
+# Use @org/team-slug or @username.
+# GitHub enforces CODEOWNERS only when branch protection requires PR reviews.
+
+# ── Global default ────────────────────────────────────────────────────────────
+# Every file not matched below requires review from the platform team.
+*                               @your-org/platform-team
+
+# ── CI / CD ──────────────────────────────────────────────────────────────────
+.github/                        @your-org/platform-team @your-org/devops
+.github/workflows/              @your-org/devops
+.github/dependabot.yml          @your-org/devops
+.github/renovate.json5          @your-org/devops
+Dockerfile                      @your-org/devops
+docker-compose*.yml             @your-org/devops
+docker-compose*.yaml            @your-org/devops
+Makefile                        @your-org/devops
+*.mk                            @your-org/devops
+.dockerignore                   @your-org/devops
+helmfile.yaml                   @your-org/devops
+**/helm/**                      @your-org/devops
+**/k8s/**                       @your-org/devops
+**/infra/**                     @your-org/devops
+**/terraform/**                 @your-org/devops
+**/*.tf                         @your-org/devops
+**/*.tfvars                     @your-org/devops
+
+# ── Security-sensitive files ─────────────────────────────────────────────────
+# Any change here requires security team sign-off.
+SECURITY.md                     @your-org/security-team
+.github/SECURITY.md             @your-org/security-team
+**/auth/**                      @your-org/security-team @your-org/platform-team
+**/crypto/**                    @your-org/security-team
+**/permissions/**               @your-org/security-team
+**/rbac/**                      @your-org/security-team
+**/*.pem                        @your-org/security-team
+**/*.crt                        @your-org/security-team
+**/*.key                        @your-org/security-team
+.gitleaks.toml                  @your-org/security-team
+semgrep.yaml                    @your-org/security-team
+trivy.yaml                      @your-org/security-team
+
+# ── Documentation ────────────────────────────────────────────────────────────
+docs/                           @your-org/docs-team
+*.md                            @your-org/docs-team
+*.mdx                           @your-org/docs-team
+docs/adr/                       @your-org/platform-team @your-org/docs-team
+CHANGELOG.md                    @your-org/platform-team
+CHANGELOG*                      @your-org/platform-team
+
+# ── Frontend ─────────────────────────────────────────────────────────────────
+src/frontend/                   @your-org/frontend-team
+src/ui/                         @your-org/frontend-team
+src/components/                 @your-org/frontend-team
+**/*.tsx                        @your-org/frontend-team
+**/*.jsx                        @your-org/frontend-team
+**/*.css                        @your-org/frontend-team
+**/*.scss                       @your-org/frontend-team
+**/*.sass                       @your-org/frontend-team
+**/stories/**                   @your-org/frontend-team
+**/storybook/**                 @your-org/frontend-team
+
+# ── Backend / API ────────────────────────────────────────────────────────────
+src/api/                        @your-org/backend-team
+src/services/                   @your-org/backend-team
+src/server/                     @your-org/backend-team
+src/routes/                     @your-org/backend-team
+src/controllers/                @your-org/backend-team
+src/middleware/                 @your-org/backend-team
+docs/api/                       @your-org/backend-team @your-org/docs-team
+openapi.yaml                    @your-org/backend-team @your-org/platform-team
+openapi.json                    @your-org/backend-team @your-org/platform-team
+swagger.yaml                    @your-org/backend-team @your-org/platform-team
+
+# ── Database / Migrations ────────────────────────────────────────────────────
+**/migrations/**                @your-org/backend-team @your-org/dba-team
+**/seeds/**                     @your-org/backend-team @your-org/dba-team
+**/schema/**                    @your-org/backend-team @your-org/dba-team
+**/*.sql                        @your-org/dba-team
+
+# ── Data / ML ────────────────────────────────────────────────────────────────
+src/ml/                         @your-org/ml-team
+src/data-pipeline/              @your-org/data-team
+notebooks/                      @your-org/data-team
+**/*.ipynb                      @your-org/data-team
+
+# ── Dependency manifests ─────────────────────────────────────────────────────
+# Changes to dependency manifests require platform team review.
+package.json                    @your-org/platform-team
+package-lock.json               @your-org/platform-team
+pnpm-lock.yaml                  @your-org/platform-team
+yarn.lock                       @your-org/platform-team
+pyproject.toml                  @your-org/platform-team
+poetry.lock                     @your-org/platform-team
+uv.lock                         @your-org/platform-team
+requirements*.txt               @your-org/platform-team
+Cargo.toml                      @your-org/platform-team
+Cargo.lock                      @your-org/platform-team
+go.mod                          @your-org/platform-team
+go.sum                          @your-org/platform-team
+pom.xml                         @your-org/platform-team
+build.gradle                    @your-org/platform-team
+build.gradle.kts                @your-org/platform-team
+*.csproj                        @your-org/platform-team
+*.sln                           @your-org/platform-team
+composer.json                   @your-org/platform-team
+composer.lock                   @your-org/platform-team
+
+# ── Release / versioning ─────────────────────────────────────────────────────
+.release-please-manifest.json   @your-org/platform-team
+release-please-config.json      @your-org/platform-team
+version.txt                     @your-org/platform-team
+VERSION                         @your-org/platform-team

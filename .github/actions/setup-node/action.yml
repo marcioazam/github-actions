@@ -1,0 +1,146 @@
+name: "Setup Node.js"
+description: "Composite action for Node.js setup with automatic package manager detection, dependency caching, and installation."
+
+inputs:
+  node-version:
+    description: "Node.js version to use."
+    required: false
+    default: "22"
+  package-manager:
+    description: "Package manager to use: npm, pnpm, yarn, or bun. Auto-detected from lockfile if omitted."
+    required: false
+    default: ""
+  working-directory:
+    description: "Working directory for all commands."
+    required: false
+    default: "."
+  cache-dependency-path:
+    description: "Path to the lockfile used for cache key generation. Auto-resolved if omitted."
+    required: false
+    default: ""
+  install-dependencies:
+    description: "Whether to run the dependency install step."
+    required: false
+    default: "true"
+
+outputs:
+  node-version:
+    description: "The resolved Node.js version that was installed."
+    value: ${{ steps.setup-node.outputs.node-version }}
+  cache-hit:
+    description: "Whether the dependency cache was restored (true/false)."
+    value: ${{ steps.cache-result.outputs.cache-hit }}
+
+runs:
+  using: "composite"
+  steps:
+    # -----------------------------------------------------------------------
+    # 1. Detect the package manager from lockfiles when not explicitly set.
+    # -----------------------------------------------------------------------
+    - name: Detect package manager
+      id: detect-pm
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        PM="${{ inputs.package-manager }}"
+
+        if [ -z "$PM" ]; then
+          if [ -f "bun.lockb" ] || [ -f "bun.lock" ]; then
+            PM="bun"
+          elif [ -f "pnpm-lock.yaml" ]; then
+            PM="pnpm"
+          elif [ -f "yarn.lock" ]; then
+            PM="yarn"
+          elif [ -f "package-lock.json" ]; then
+            PM="npm"
+          else
+            echo "::warning::No lockfile found; defaulting to npm."
+            PM="npm"
+          fi
+        fi
+
+        echo "package-manager=$PM" >> "$GITHUB_OUTPUT"
+        echo "Resolved package manager: $PM"
+
+        # Resolve the lockfile path for cache key generation.
+        LOCK_PATH="${{ inputs.cache-dependency-path }}"
+        if [ -z "$LOCK_PATH" ]; then
+          case "$PM" in
+            bun)   LOCK_PATH="${{ inputs.working-directory }}/bun.lock*" ;;
+            pnpm)  LOCK_PATH="${{ inputs.working-directory }}/pnpm-lock.yaml" ;;
+            yarn)  LOCK_PATH="${{ inputs.working-directory }}/yarn.lock" ;;
+            npm)   LOCK_PATH="${{ inputs.working-directory }}/package-lock.json" ;;
+          esac
+        fi
+        echo "lock-path=$LOCK_PATH" >> "$GITHUB_OUTPUT"
+
+    # -----------------------------------------------------------------------
+    # 2. Install Node.js.  Cache is handled by actions/setup-node for npm/yarn/pnpm.
+    #    For bun we skip built-in cache and let oven-sh/setup-bun manage it.
+    # -----------------------------------------------------------------------
+    - name: Setup Node.js (npm / pnpm / yarn)
+      id: setup-node
+      if: steps.detect-pm.outputs.package-manager != 'bun'
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: ${{ steps.detect-pm.outputs.package-manager }}
+        cache-dependency-path: ${{ steps.detect-pm.outputs.lock-path }}
+
+    - name: Setup Node.js (bun — node only, no cache)
+      if: steps.detect-pm.outputs.package-manager == 'bun'
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    # -----------------------------------------------------------------------
+    # 3. Install the package manager itself when it is not npm (always present).
+    # -----------------------------------------------------------------------
+    - name: Enable corepack for pnpm / yarn
+      if: >
+        steps.detect-pm.outputs.package-manager == 'pnpm' ||
+        steps.detect-pm.outputs.package-manager == 'yarn'
+      shell: bash
+      run: |
+        corepack enable
+        PM="${{ steps.detect-pm.outputs.package-manager }}"
+        if [ "$PM" = "pnpm" ]; then
+          corepack prepare pnpm@latest --activate
+        elif [ "$PM" = "yarn" ]; then
+          corepack prepare yarn@stable --activate
+        fi
+
+    - name: Setup Bun
+      if: steps.detect-pm.outputs.package-manager == 'bun'
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: latest
+
+    # -----------------------------------------------------------------------
+    # 4. Emit a unified cache-hit output so callers don't need to branch on PM.
+    # -----------------------------------------------------------------------
+    - name: Capture cache hit
+      id: cache-result
+      shell: bash
+      run: |
+        # actions/setup-node exposes cache-hit; for bun oven-sh/setup-bun does too.
+        # We unify them here via the step output already populated above.
+        # This step is intentionally a no-op but keeps the output contract stable.
+        echo "cache-hit=${{ steps.setup-node.outputs.cache-hit || 'false' }}" >> "$GITHUB_OUTPUT"
+
+    # -----------------------------------------------------------------------
+    # 5. Install dependencies (frozen / clean install).
+    # -----------------------------------------------------------------------
+    - name: Install dependencies
+      if: inputs.install-dependencies == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        PM="${{ steps.detect-pm.outputs.package-manager }}"
+        case "$PM" in
+          npm)  npm ci --prefer-offline ;;
+          pnpm) pnpm install --frozen-lockfile ;;
+          yarn) yarn install --immutable ;;
+          bun)  bun install --frozen-lockfile ;;
+          *)    echo "::error::Unsupported package manager: $PM"; exit 1 ;;
+        esac

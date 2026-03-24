@@ -1,0 +1,7 @@
+{
+  ".": "0.1.0",
+  "packages/api": "0.1.0",
+  "packages/ui": "0.1.0",
+  "services/worker": "0.1.0",
+  "services/gateway": "0.1.0"
+}

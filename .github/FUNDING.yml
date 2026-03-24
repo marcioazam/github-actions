@@ -1,0 +1,38 @@
+# Funding configuration for this project
+# See: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/displaying-a-sponsor-button-in-your-repository
+
+# GitHub Sponsors username(s)
+github: []
+
+# Patreon username
+patreon: ""
+
+# Open Collective slug
+open_collective: ""
+
+# Ko-fi username
+ko_fi: ""
+
+# Tidelift package
+# tidelift: "npm/package-name"
+
+# Community Bridge project (formerly Linux Foundation CommunityBridge)
+community_bridge: ""
+
+# Liberapay username
+liberapay: ""
+
+# IssueHunt username
+issuehunt: ""
+
+# Lfx Mentorship project
+lfx_crowdfunding: ""
+
+# Polar username
+polar: ""
+
+# Buy Me a Coffee username
+buy_me_a_coffee: ""
+
+# Custom sponsorship URL(s) — up to 4 URLs
+custom: []

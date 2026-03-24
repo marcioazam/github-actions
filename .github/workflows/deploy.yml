@@ -1,0 +1,1789 @@
+# ============================================================
+# Reusable Deployment Workflow — State of the Art 2026
+# Supports: AWS (ECS/EKS/Lambda) · Azure (ACA/AKS) · GCP (Cloud Run/GKE) · Generic Kubernetes
+# Auth: OIDC only — no static credentials
+# Strategies: rolling · blue-green · canary
+# ============================================================
+
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      # ----- Target Environment -----
+      environment:
+        description: "Target environment (dev / staging / production)"
+        type: string
+        required: true
+
+      deploy-strategy:
+        description: "Deployment strategy: rolling | blue-green | canary"
+        type: string
+        required: false
+        default: rolling
+
+      # ----- Cloud Provider -----
+      cloud-provider:
+        description: "Cloud provider: aws | azure | gcp | kubernetes"
+        type: string
+        required: true
+
+      # AWS
+      aws-region:
+        description: "AWS region (e.g. us-east-1)"
+        type: string
+        required: false
+        default: ""
+
+      # Azure
+      azure-resource-group:
+        description: "Azure resource group name"
+        type: string
+        required: false
+        default: ""
+
+      # GCP
+      gcp-project:
+        description: "GCP project ID"
+        type: string
+        required: false
+        default: ""
+
+      # Kubernetes (all providers)
+      k8s-cluster:
+        description: "Kubernetes cluster name"
+        type: string
+        required: false
+        default: ""
+
+      k8s-namespace:
+        description: "Kubernetes namespace"
+        type: string
+        required: false
+        default: default
+
+      # ----- Artifact -----
+      docker-image:
+        description: "Docker image name (without tag)"
+        type: string
+        required: true
+
+      docker-tag:
+        description: "Docker image tag to deploy"
+        type: string
+        required: true
+
+      # ----- Health Checks -----
+      health-check-url:
+        description: "URL to poll for post-deploy health verification"
+        type: string
+        required: false
+        default: ""
+
+      health-check-timeout:
+        description: "Seconds to wait for health checks to pass"
+        type: number
+        required: false
+        default: 300
+
+      # ----- Behaviour -----
+      rollback-on-failure:
+        description: "Automatically rollback if post-deploy checks fail"
+        type: boolean
+        required: false
+        default: true
+
+      require-approval:
+        description: "Require manual approval before deploying to this environment"
+        type: boolean
+        required: false
+        default: false
+
+      # ----- Notifications -----
+      slack-webhook-url:
+        description: "Slack webhook URL for deployment notifications"
+        type: string
+        required: false
+        default: ""
+
+    secrets:
+      # OIDC Role/Service-Principal/Workload-Identity Federation — no static keys
+      AWS_ROLE_ARN:
+        required: false
+      AZURE_CLIENT_ID:
+        required: false
+      AZURE_TENANT_ID:
+        required: false
+      AZURE_SUBSCRIPTION_ID:
+        required: false
+      GCP_WORKLOAD_IDENTITY_PROVIDER:
+        required: false
+      GCP_SERVICE_ACCOUNT:
+        required: false
+      # Generic k8s kubeconfig (base64-encoded) — only for self-hosted clusters
+      KUBECONFIG_B64:
+        required: false
+      # Slack (passed explicitly when the caller cannot expose the webhook as a plain input)
+      SLACK_WEBHOOK_URL:
+        required: false
+
+# ── Concurrency: one active deploy per environment at a time ──────────────────
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false # queue, never cancel an in-flight deploy
+
+# ── Minimum permissions — OIDC token write required for cloud auth ─────────────
+permissions:
+  contents: read
+  id-token: write # OIDC
+  deployments: write # GitHub deployment status
+  actions: read
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 1 — Pre-deploy checks
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+  pre-deploy-checks:
+    name: Pre-Deploy Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ inputs.environment }}
+    outputs:
+      validated: ${{ steps.validate.outputs.validated }}
+      previous-image: ${{ steps.snapshot.outputs.previous-image }}
+      canary-weight: ${{ steps.strategy.outputs.canary-weight }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+          allowed-endpoints: >
+            api.github.com:443
+            ghcr.io:443
+            auth.docker.io:443
+            registry-1.docker.io:443
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ── Input validation ──────────────────────────────────────────────────
+      - name: Validate inputs
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Validate environment
+          case "${{ inputs.environment }}" in
+            dev|staging|production) ;;
+            *)
+              echo "::error::Invalid environment '${{ inputs.environment }}'. Must be dev, staging, or production."
+              exit 1
+              ;;
+          esac
+
+          # Validate deploy-strategy
+          case "${{ inputs.deploy-strategy }}" in
+            rolling|blue-green|canary) ;;
+            *)
+              echo "::error::Invalid deploy-strategy '${{ inputs.deploy-strategy }}'. Must be rolling, blue-green, or canary."
+              exit 1
+              ;;
+          esac
+
+          # Validate cloud-provider
+          case "${{ inputs.cloud-provider }}" in
+            aws|azure|gcp|kubernetes) ;;
+            *)
+              echo "::error::Invalid cloud-provider '${{ inputs.cloud-provider }}'. Must be aws, azure, gcp, or kubernetes."
+              exit 1
+              ;;
+          esac
+
+          # Validate provider-specific required inputs
+          if [[ "${{ inputs.cloud-provider }}" == "aws" && -z "${{ inputs.aws-region }}" ]]; then
+            echo "::error::aws-region is required when cloud-provider is aws."
+            exit 1
+          fi
+          if [[ "${{ inputs.cloud-provider }}" == "azure" && -z "${{ inputs.azure-resource-group }}" ]]; then
+            echo "::error::azure-resource-group is required when cloud-provider is azure."
+            exit 1
+          fi
+          if [[ "${{ inputs.cloud-provider }}" == "gcp" && -z "${{ inputs.gcp-project }}" ]]; then
+            echo "::error::gcp-project is required when cloud-provider is gcp."
+            exit 1
+          fi
+
+          # Validate docker-tag not empty / not "latest" in production
+          if [[ -z "${{ inputs.docker-tag }}" ]]; then
+            echo "::error::docker-tag must not be empty."
+            exit 1
+          fi
+          if [[ "${{ inputs.environment }}" == "production" && "${{ inputs.docker-tag }}" == "latest" ]]; then
+            echo "::error::docker-tag 'latest' is not allowed in production. Pin a specific tag."
+            exit 1
+          fi
+
+          echo "validated=true" >> "$GITHUB_OUTPUT"
+          echo "All inputs validated successfully."
+
+      # ── Strategy parameters ───────────────────────────────────────────────
+      - name: Compute strategy parameters
+        id: strategy
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STRATEGY="${{ inputs.deploy-strategy }}"
+          ENV="${{ inputs.environment }}"
+
+          case "$STRATEGY" in
+            canary)
+              # Canary weights: dev=50%, staging=25%, production=10% initial
+              case "$ENV" in
+                dev)         CANARY_WEIGHT=50  ;;
+                staging)     CANARY_WEIGHT=25  ;;
+                production)  CANARY_WEIGHT=10  ;;
+              esac
+              echo "canary-weight=${CANARY_WEIGHT}" >> "$GITHUB_OUTPUT"
+              echo "Canary strategy: initial traffic weight = ${CANARY_WEIGHT}%"
+              ;;
+            *)
+              echo "canary-weight=100" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      # ── Snapshot current deployed image for rollback ──────────────────────
+      - name: Record pre-deploy image snapshot
+        id: snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This placeholder records the current image tag from env metadata.
+          # Each provider job will update this value via deployment API or describe calls.
+          echo "previous-image=${{ inputs.docker-image }}:rollback-unknown" >> "$GITHUB_OUTPUT"
+          echo "Snapshot recorded for rollback reference."
+
+      # ── Target environment health baseline ────────────────────────────────
+      - name: Check target environment baseline health
+        if: inputs.health-check-url != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          URL="${{ inputs.health-check-url }}"
+          echo "Checking baseline health of ${URL}..."
+
+          HTTP_STATUS=$(curl --silent --max-time 15 --retry 3 --retry-delay 5 \
+            --write-out "%{http_code}" --output /dev/null "${URL}") || true
+
+          if [[ "${HTTP_STATUS}" =~ ^(200|201|204|301|302)$ ]]; then
+            echo "Baseline health check passed (HTTP ${HTTP_STATUS})."
+          else
+            echo "::warning::Baseline health check returned HTTP ${HTTP_STATUS}. Proceeding with caution."
+          fi
+
+      # ── Approval gate ─────────────────────────────────────────────────────
+      - name: Manual approval gate
+        if: inputs.require-approval == true
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ github.token }}
+          approvers: ${{ github.repository_owner }}
+          minimum-approvals: 1
+          issue-title: "Deployment approval required: ${{ inputs.environment }} — ${{ inputs.docker-image }}:${{ inputs.docker-tag }}"
+          issue-body: |
+            ## Deployment Approval Request
+
+            | Field              | Value                                         |
+            |--------------------|-----------------------------------------------|
+            | Environment        | `${{ inputs.environment }}`                   |
+            | Cloud Provider     | `${{ inputs.cloud-provider }}`                |
+            | Docker Image       | `${{ inputs.docker-image }}:${{ inputs.docker-tag }}` |
+            | Deploy Strategy    | `${{ inputs.deploy-strategy }}`               |
+            | Triggered by       | @${{ github.actor }}                          |
+            | Workflow run       | ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} |
+
+            Please approve or deny this deployment by reacting with **:+1:** (approve) or **:-1:** (deny).
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 2 — Deploy: AWS (ECS / EKS / Lambda)
+  # ───────────────────────────────────────────────────────────────────────────
+  deploy-aws:
+    name: Deploy — AWS
+    needs: pre-deploy-checks
+    if: |
+      needs.pre-deploy-checks.outputs.validated == 'true' &&
+      inputs.cloud-provider == 'aws'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.health-check-url }}
+    outputs:
+      deploy-status: ${{ steps.finalize.outputs.deploy-status }}
+      previous-task-def: ${{ steps.ecs-describe.outputs.previous-task-def }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+          allowed-endpoints: >
+            api.github.com:443
+            *.amazonaws.com:443
+            ghcr.io:443
+            auth.docker.io:443
+            registry-1.docker.io:443
+            sts.amazonaws.com:443
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ── OIDC auth — no static AWS keys ────────────────────────────────────
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region }}
+          role-session-name: github-deploy-${{ inputs.environment }}-${{ github.run_id }}
+          role-duration-seconds: 1800
+
+      - name: Verify AWS identity
+        shell: bash
+        run: aws sts get-caller-identity --query 'Arn' --output text
+
+      # ── ECS: snapshot current task definition ─────────────────────────────
+      - name: Describe current ECS service (snapshot for rollback)
+        id: ecs-describe
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SERVICE_NAME="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          CLUSTER_NAME="${{ inputs.environment }}-cluster"
+
+          # Gracefully handle non-ECS deployments
+          if ! aws ecs describe-services \
+               --cluster "${CLUSTER_NAME}" \
+               --services "${SERVICE_NAME}" \
+               --query 'services[0].taskDefinition' \
+               --output text 2>/dev/null > /tmp/current-task-def.txt; then
+            echo "ECS service not found — skipping snapshot (may be EKS/Lambda)."
+            echo "previous-task-def=none" >> "$GITHUB_OUTPUT"
+          else
+            PREV_TASK_DEF=$(cat /tmp/current-task-def.txt)
+            echo "previous-task-def=${PREV_TASK_DEF}" >> "$GITHUB_OUTPUT"
+            echo "Current task definition: ${PREV_TASK_DEF}"
+          fi
+
+      # ── Rolling deploy ─────────────────────────────────────────────────────
+      - name: ECS rolling deploy
+        if: inputs.deploy-strategy == 'rolling'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CLUSTER="${{ inputs.environment }}-cluster"
+          SERVICE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}:${{ inputs.docker-tag }}"
+
+          echo "Fetching current ECS task definition..."
+          TASK_DEF_ARN=$(aws ecs describe-services \
+            --cluster "${CLUSTER}" --services "${SERVICE}" \
+            --query 'services[0].taskDefinition' --output text)
+
+          TASK_DEF_JSON=$(aws ecs describe-task-definition \
+            --task-definition "${TASK_DEF_ARN}" \
+            --query 'taskDefinition' --output json)
+
+          # Update container image
+          NEW_TASK_DEF=$(echo "${TASK_DEF_JSON}" | jq \
+            --arg IMAGE "${IMAGE}" \
+            '.containerDefinitions[0].image = $IMAGE
+             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                   .placementConstraints, .compatibilities, .registeredAt,
+                   .registeredBy)')
+
+          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "${NEW_TASK_DEF}" \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+
+          echo "Registered new task definition: ${NEW_TASK_DEF_ARN}"
+
+          aws ecs update-service \
+            --cluster "${CLUSTER}" \
+            --service "${SERVICE}" \
+            --task-definition "${NEW_TASK_DEF_ARN}" \
+            --force-new-deployment
+
+          echo "Waiting for ECS service to stabilize (rolling deploy)..."
+          aws ecs wait services-stable \
+            --cluster "${CLUSTER}" \
+            --services "${SERVICE}"
+          echo "ECS rolling deploy complete."
+
+      # ── Blue-green deploy ──────────────────────────────────────────────────
+      - name: ECS blue-green deploy (CodeDeploy)
+        if: inputs.deploy-strategy == 'blue-green'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CLUSTER="${{ inputs.environment }}-cluster"
+          SERVICE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}:${{ inputs.docker-tag }}"
+          APP_NAME="${{ inputs.environment }}-app"
+          DG_NAME="${{ inputs.environment }}-dg"
+
+          # Fetch and update task definition
+          TASK_DEF_ARN=$(aws ecs describe-services \
+            --cluster "${CLUSTER}" --services "${SERVICE}" \
+            --query 'services[0].taskDefinition' --output text)
+
+          TASK_DEF_JSON=$(aws ecs describe-task-definition \
+            --task-definition "${TASK_DEF_ARN}" \
+            --query 'taskDefinition' --output json)
+
+          NEW_TASK_DEF=$(echo "${TASK_DEF_JSON}" | jq \
+            --arg IMAGE "${IMAGE}" \
+            '.containerDefinitions[0].image = $IMAGE
+             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                   .placementConstraints, .compatibilities, .registeredAt,
+                   .registeredBy)')
+
+          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "${NEW_TASK_DEF}" \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+
+          # Trigger CodeDeploy blue-green deployment
+          CONTAINER_NAME=$(echo "${TASK_DEF_JSON}" | jq -r '.containerDefinitions[0].name')
+          CONTAINER_PORT=$(echo "${TASK_DEF_JSON}" | jq -r '.containerDefinitions[0].portMappings[0].containerPort')
+
+          cat > /tmp/appspec.json <<EOF
+          {
+            "version": "0.0",
+            "Resources": [{
+              "TargetService": {
+                "Type": "AWS::ECS::Service",
+                "Properties": {
+                  "TaskDefinition": "${NEW_TASK_DEF_ARN}",
+                  "LoadBalancerInfo": {
+                    "ContainerName": "${CONTAINER_NAME}",
+                    "ContainerPort": ${CONTAINER_PORT}
+                  }
+                }
+              }
+            }]
+          }
+          EOF
+
+          DEPLOYMENT_ID=$(aws deploy create-deployment \
+            --application-name "${APP_NAME}" \
+            --deployment-group-name "${DG_NAME}" \
+            --revision '{"revisionType":"AppSpecContent","appSpecContent":{"content":"'"$(cat /tmp/appspec.json | tr -d '\n')"'"}}' \
+            --description "Blue-green deploy ${{ inputs.docker-tag }} to ${{ inputs.environment }}" \
+            --query 'deploymentId' --output text)
+
+          echo "CodeDeploy deployment started: ${DEPLOYMENT_ID}"
+          echo "Waiting for blue-green deployment to complete..."
+
+          aws deploy wait deployment-successful \
+            --deployment-id "${DEPLOYMENT_ID}"
+          echo "Blue-green deployment complete."
+
+      # ── Canary deploy ─────────────────────────────────────────────────────
+      - name: ECS canary deploy
+        if: inputs.deploy-strategy == 'canary'
+        shell: bash
+        env:
+          CANARY_WEIGHT: ${{ needs.pre-deploy-checks.outputs.canary-weight }}
+        run: |
+          set -euo pipefail
+
+          CLUSTER="${{ inputs.environment }}-cluster"
+          SERVICE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}:${{ inputs.docker-tag }}"
+
+          echo "Canary deploy: routing ${CANARY_WEIGHT}% traffic to ${IMAGE}"
+
+          # Fetch and update task definition for canary task set
+          TASK_DEF_ARN=$(aws ecs describe-services \
+            --cluster "${CLUSTER}" --services "${SERVICE}" \
+            --query 'services[0].taskDefinition' --output text)
+
+          TASK_DEF_JSON=$(aws ecs describe-task-definition \
+            --task-definition "${TASK_DEF_ARN}" \
+            --query 'taskDefinition' --output json)
+
+          NEW_TASK_DEF=$(echo "${TASK_DEF_JSON}" | jq \
+            --arg IMAGE "${IMAGE}" \
+            '.containerDefinitions[0].image = $IMAGE
+             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                   .placementConstraints, .compatibilities, .registeredAt,
+                   .registeredBy)')
+
+          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "${NEW_TASK_DEF}" \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+
+          # Create canary task set
+          TASK_SET_ID=$(aws ecs create-task-set \
+            --cluster "${CLUSTER}" \
+            --service "${SERVICE}" \
+            --task-definition "${NEW_TASK_DEF_ARN}" \
+            --scale "value=${CANARY_WEIGHT},unit=PERCENT" \
+            --query 'taskSet.id' --output text)
+
+          echo "Canary task set created: ${TASK_SET_ID}"
+          echo "Canary at ${CANARY_WEIGHT}% traffic. Monitor and promote via post-deploy checks."
+
+      # ── EKS deploy ────────────────────────────────────────────────────────
+      - name: EKS deploy
+        if: inputs.k8s-cluster != '' && inputs.deploy-strategy == 'rolling'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws eks update-kubeconfig \
+            --region "${{ inputs.aws-region }}" \
+            --name "${{ inputs.k8s-cluster }}"
+
+          kubectl set image deployment/app \
+            app="${{ inputs.docker-image }}:${{ inputs.docker-tag }}" \
+            --namespace="${{ inputs.k8s-namespace }}" \
+            --record=false
+
+          kubectl rollout status deployment/app \
+            --namespace="${{ inputs.k8s-namespace }}" \
+            --timeout="${{ inputs.health-check-timeout }}s"
+          echo "EKS rolling deploy complete."
+
+      - name: Finalize AWS deploy status
+        id: finalize
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${{ job.status }}" == "success" ]]; then
+            echo "deploy-status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy-status=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 3 — Deploy: Azure (ACA / AKS)
+  # ───────────────────────────────────────────────────────────────────────────
+  deploy-azure:
+    name: Deploy — Azure
+    needs: pre-deploy-checks
+    if: |
+      needs.pre-deploy-checks.outputs.validated == 'true' &&
+      inputs.cloud-provider == 'azure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.health-check-url }}
+    outputs:
+      deploy-status: ${{ steps.finalize.outputs.deploy-status }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+          allowed-endpoints: >
+            api.github.com:443
+            ghcr.io:443
+            auth.docker.io:443
+            registry-1.docker.io:443
+            login.microsoftonline.com:443
+            management.azure.com:443
+            *.azurecr.io:443
+            *.azurecontainerapps.io:443
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ── OIDC auth — no static Azure credentials ───────────────────────────
+      - name: Azure login via OIDC (Federated Identity)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Verify Azure identity
+        shell: bash
+        run: az account show --query '{subscription:id, tenant:tenantId}' --output table
+
+      # ── Azure Container Apps rolling deploy ───────────────────────────────
+      - name: ACA rolling deploy
+        if: inputs.deploy-strategy == 'rolling'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_NAME="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}:${{ inputs.docker-tag }}"
+
+          echo "Updating Azure Container App '${APP_NAME}' with image '${IMAGE}'..."
+
+          az containerapp update \
+            --name "${APP_NAME}" \
+            --resource-group "${{ inputs.azure-resource-group }}" \
+            --image "${IMAGE}" \
+            --output table
+
+          echo "Waiting for revision to be active..."
+          az containerapp revision list \
+            --name "${APP_NAME}" \
+            --resource-group "${{ inputs.azure-resource-group }}" \
+            --query "[?properties.active==\`true\`].{Revision:name,Image:properties.template.containers[0].image,Traffic:properties.trafficWeight}" \
+            --output table
+
+          echo "ACA rolling deploy complete."
+
+      # ── ACA blue-green via revision traffic splitting ────────────────────
+      - name: ACA blue-green deploy
+        if: inputs.deploy-strategy == 'blue-green'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_NAME="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}:${{ inputs.docker-tag }}"
+          RG="${{ inputs.azure-resource-group }}"
+
+          # Get current active revision (blue)
+          BLUE_REVISION=$(az containerapp revision list \
+            --name "${APP_NAME}" --resource-group "${RG}" \
+            --query "[?properties.active==\`true\`] | [0].name" --output tsv)
+
+          echo "Blue (current) revision: ${BLUE_REVISION}"
+
+          # Create new revision without traffic (green)
+          az containerapp update \
+            --name "${APP_NAME}" \
+            --resource-group "${RG}" \
+            --image "${IMAGE}" \
+            --revision-suffix "green-${{ github.run_id }}" \
+            --output none
+
+          GREEN_REVISION=$(az containerapp revision list \
+            --name "${APP_NAME}" --resource-group "${RG}" \
+            --query "[?contains(name,'green-${{ github.run_id }}')].name | [0]" --output tsv)
+
+          echo "Green (new) revision: ${GREEN_REVISION}"
+
+          # Route 100% traffic to green
+          az containerapp ingress traffic set \
+            --name "${APP_NAME}" \
+            --resource-group "${RG}" \
+            --revision-weight "${GREEN_REVISION}=100" \
+            --output none
+
+          # Deactivate blue
+          az containerapp revision deactivate \
+            --revision "${BLUE_REVISION}" \
+            --resource-group "${RG}" \
+            --output none
+
+          echo "Blue-green swap complete. Green revision active: ${GREEN_REVISION}"
+
+      # ── ACA canary via traffic split ───────────────────────────────────────
+      - name: ACA canary deploy
+        if: inputs.deploy-strategy == 'canary'
+        shell: bash
+        env:
+          CANARY_WEIGHT: ${{ needs.pre-deploy-checks.outputs.canary-weight }}
+        run: |
+          set -euo pipefail
+
+          APP_NAME="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}:${{ inputs.docker-tag }}"
+          RG="${{ inputs.azure-resource-group }}"
+          STABLE_WEIGHT=$((100 - CANARY_WEIGHT))
+
+          STABLE_REVISION=$(az containerapp revision list \
+            --name "${APP_NAME}" --resource-group "${RG}" \
+            --query "[?properties.active==\`true\`] | [0].name" --output tsv)
+
+          # Deploy canary revision
+          az containerapp update \
+            --name "${APP_NAME}" \
+            --resource-group "${RG}" \
+            --image "${IMAGE}" \
+            --revision-suffix "canary-${{ github.run_id }}" \
+            --output none
+
+          CANARY_REVISION=$(az containerapp revision list \
+            --name "${APP_NAME}" --resource-group "${RG}" \
+            --query "[?contains(name,'canary-${{ github.run_id }}')].name | [0]" --output tsv)
+
+          # Split traffic: stable gets remaining %, canary gets CANARY_WEIGHT%
+          az containerapp ingress traffic set \
+            --name "${APP_NAME}" \
+            --resource-group "${RG}" \
+            --revision-weight "${STABLE_REVISION}=${STABLE_WEIGHT}" "${CANARY_REVISION}=${CANARY_WEIGHT}" \
+            --output none
+
+          echo "Canary revision '${CANARY_REVISION}' is live at ${CANARY_WEIGHT}% traffic."
+
+      # ── AKS deploy ────────────────────────────────────────────────────────
+      - name: AKS deploy
+        if: inputs.k8s-cluster != '' && inputs.deploy-strategy == 'rolling'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          az aks get-credentials \
+            --resource-group "${{ inputs.azure-resource-group }}" \
+            --name "${{ inputs.k8s-cluster }}" \
+            --overwrite-existing
+
+          kubectl set image deployment/app \
+            app="${{ inputs.docker-image }}:${{ inputs.docker-tag }}" \
+            --namespace="${{ inputs.k8s-namespace }}"
+
+          kubectl rollout status deployment/app \
+            --namespace="${{ inputs.k8s-namespace }}" \
+            --timeout="${{ inputs.health-check-timeout }}s"
+          echo "AKS rolling deploy complete."
+
+      - name: Finalize Azure deploy status
+        id: finalize
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${{ job.status }}" == "success" ]]; then
+            echo "deploy-status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy-status=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 4 — Deploy: GCP (Cloud Run / GKE)
+  # ───────────────────────────────────────────────────────────────────────────
+  deploy-gcp:
+    name: Deploy — GCP
+    needs: pre-deploy-checks
+    if: |
+      needs.pre-deploy-checks.outputs.validated == 'true' &&
+      inputs.cloud-provider == 'gcp'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.health-check-url }}
+    outputs:
+      deploy-status: ${{ steps.finalize.outputs.deploy-status }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+          allowed-endpoints: >
+            api.github.com:443
+            ghcr.io:443
+            auth.docker.io:443
+            registry-1.docker.io:443
+            oauth2.googleapis.com:443
+            iam.googleapis.com:443
+            sts.googleapis.com:443
+            run.googleapis.com:443
+            container.googleapis.com:443
+            *.pkg.dev:443
+            *.gcr.io:443
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ── OIDC auth — Workload Identity Federation, no service account keys ─
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ inputs.gcp-project }}
+
+      - name: Verify GCP identity
+        shell: bash
+        run: gcloud auth list --filter="status:ACTIVE" --format="value(account)"
+
+      # ── Cloud Run rolling deploy ──────────────────────────────────────────
+      - name: Cloud Run rolling deploy
+        if: inputs.deploy-strategy == 'rolling'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SERVICE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}:${{ inputs.docker-tag }}"
+          REGION="${{ inputs.aws-region != '' && inputs.aws-region || 'us-central1' }}"
+
+          gcloud run deploy "${SERVICE}" \
+            --image="${IMAGE}" \
+            --region="${REGION}" \
+            --project="${{ inputs.gcp-project }}" \
+            --platform=managed \
+            --traffic=LATEST=100 \
+            --max-instances=10 \
+            --min-instances=1 \
+            --concurrency=80 \
+            --timeout=300s \
+            --quiet
+
+          echo "Cloud Run service URL:"
+          gcloud run services describe "${SERVICE}" \
+            --region="${REGION}" \
+            --project="${{ inputs.gcp-project }}" \
+            --format="value(status.url)"
+          echo "Cloud Run rolling deploy complete."
+
+      # ── Cloud Run blue-green via named revisions ──────────────────────────
+      - name: Cloud Run blue-green deploy
+        if: inputs.deploy-strategy == 'blue-green'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SERVICE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}:${{ inputs.docker-tag }}"
+          REGION="${{ inputs.aws-region != '' && inputs.aws-region || 'us-central1' }}"
+          REVISION_TAG="green-${{ github.run_id }}"
+
+          # Deploy new revision with 0% traffic
+          gcloud run deploy "${SERVICE}" \
+            --image="${IMAGE}" \
+            --region="${REGION}" \
+            --project="${{ inputs.gcp-project }}" \
+            --platform=managed \
+            --no-traffic \
+            --tag="${REVISION_TAG}" \
+            --quiet
+
+          LATEST_REVISION=$(gcloud run services describe "${SERVICE}" \
+            --region="${REGION}" --project="${{ inputs.gcp-project }}" \
+            --format="value(status.latestCreatedRevisionName)")
+
+          echo "Green revision deployed: ${LATEST_REVISION} (0% traffic)"
+
+          # Promote green to 100% traffic
+          gcloud run services update-traffic "${SERVICE}" \
+            --region="${REGION}" \
+            --project="${{ inputs.gcp-project }}" \
+            --to-latest \
+            --quiet
+
+          echo "Blue-green swap complete. All traffic routed to ${LATEST_REVISION}."
+
+      # ── Cloud Run canary via traffic split ────────────────────────────────
+      - name: Cloud Run canary deploy
+        if: inputs.deploy-strategy == 'canary'
+        shell: bash
+        env:
+          CANARY_WEIGHT: ${{ needs.pre-deploy-checks.outputs.canary-weight }}
+        run: |
+          set -euo pipefail
+
+          SERVICE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}:${{ inputs.docker-tag }}"
+          REGION="${{ inputs.aws-region != '' && inputs.aws-region || 'us-central1' }}"
+          STABLE_WEIGHT=$((100 - CANARY_WEIGHT))
+
+          # Deploy canary revision with 0% traffic first
+          gcloud run deploy "${SERVICE}" \
+            --image="${IMAGE}" \
+            --region="${REGION}" \
+            --project="${{ inputs.gcp-project }}" \
+            --platform=managed \
+            --no-traffic \
+            --tag="canary" \
+            --quiet
+
+          LATEST_REVISION=$(gcloud run services describe "${SERVICE}" \
+            --region="${REGION}" --project="${{ inputs.gcp-project }}" \
+            --format="value(status.latestCreatedRevisionName)")
+
+          STABLE_REVISION=$(gcloud run services describe "${SERVICE}" \
+            --region="${REGION}" --project="${{ inputs.gcp-project }}" \
+            --format="value(status.traffic[0].revisionName)")
+
+          # Split traffic
+          gcloud run services update-traffic "${SERVICE}" \
+            --region="${REGION}" \
+            --project="${{ inputs.gcp-project }}" \
+            --to-revisions="${LATEST_REVISION}=${CANARY_WEIGHT},${STABLE_REVISION}=${STABLE_WEIGHT}" \
+            --quiet
+
+          echo "Canary revision '${LATEST_REVISION}' live at ${CANARY_WEIGHT}% traffic."
+
+      # ── GKE deploy ────────────────────────────────────────────────────────
+      - name: GKE deploy
+        if: inputs.k8s-cluster != '' && inputs.deploy-strategy == 'rolling'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REGION="${{ inputs.aws-region != '' && inputs.aws-region || 'us-central1' }}"
+
+          gcloud container clusters get-credentials "${{ inputs.k8s-cluster }}" \
+            --region="${REGION}" \
+            --project="${{ inputs.gcp-project }}"
+
+          kubectl set image deployment/app \
+            app="${{ inputs.docker-image }}:${{ inputs.docker-tag }}" \
+            --namespace="${{ inputs.k8s-namespace }}"
+
+          kubectl rollout status deployment/app \
+            --namespace="${{ inputs.k8s-namespace }}" \
+            --timeout="${{ inputs.health-check-timeout }}s"
+          echo "GKE rolling deploy complete."
+
+      - name: Finalize GCP deploy status
+        id: finalize
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${{ job.status }}" == "success" ]]; then
+            echo "deploy-status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy-status=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 5 — Deploy: Generic Kubernetes (kubectl / Helm)
+  # ───────────────────────────────────────────────────────────────────────────
+  deploy-kubernetes:
+    name: Deploy — Kubernetes
+    needs: pre-deploy-checks
+    if: |
+      needs.pre-deploy-checks.outputs.validated == 'true' &&
+      inputs.cloud-provider == 'kubernetes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.health-check-url }}
+    outputs:
+      deploy-status: ${{ steps.finalize.outputs.deploy-status }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+          allowed-endpoints: >
+            api.github.com:443
+            ghcr.io:443
+            auth.docker.io:443
+            registry-1.docker.io:443
+            get.helm.sh:443
+            objects.githubusercontent.com:443
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ── Kubeconfig from secret (base64-encoded) ────────────────────────────
+      - name: Configure kubeconfig
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.kube"
+          echo "${{ secrets.KUBECONFIG_B64 }}" | base64 --decode > "${HOME}/.kube/config"
+          chmod 600 "${HOME}/.kube/config"
+          kubectl cluster-info
+          kubectl get nodes --no-headers | awk '{print $1, $2}'
+
+      # ── Install Helm ───────────────────────────────────────────────────────
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.17.0
+
+      # ── Rolling deploy via Helm upgrade ───────────────────────────────────
+      - name: Helm rolling deploy
+        if: inputs.deploy-strategy == 'rolling'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          NS="${{ inputs.k8s-namespace }}"
+          IMAGE="${{ inputs.docker-image }}"
+          TAG="${{ inputs.docker-tag }}"
+
+          if helm status "${RELEASE}" --namespace "${NS}" &>/dev/null; then
+            echo "Upgrading existing Helm release '${RELEASE}'..."
+            helm upgrade "${RELEASE}" ./helm \
+              --namespace "${NS}" \
+              --set "image.repository=${IMAGE}" \
+              --set "image.tag=${TAG}" \
+              --set "strategy.type=RollingUpdate" \
+              --set "strategy.rollingUpdate.maxSurge=1" \
+              --set "strategy.rollingUpdate.maxUnavailable=0" \
+              --atomic \
+              --timeout="${{ inputs.health-check-timeout }}s" \
+              --wait
+          else
+            echo "Installing new Helm release '${RELEASE}'..."
+            helm install "${RELEASE}" ./helm \
+              --namespace "${NS}" \
+              --create-namespace \
+              --set "image.repository=${IMAGE}" \
+              --set "image.tag=${TAG}" \
+              --atomic \
+              --timeout="${{ inputs.health-check-timeout }}s" \
+              --wait
+          fi
+
+          echo "Rolling deploy complete:"
+          helm status "${RELEASE}" --namespace "${NS}"
+
+      # ── Blue-green via Helm (parallel deployments + service swap) ─────────
+      - name: Helm blue-green deploy
+        if: inputs.deploy-strategy == 'blue-green'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NS="${{ inputs.k8s-namespace }}"
+          BASE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}"
+          TAG="${{ inputs.docker-tag }}"
+
+          # Determine active slot
+          if helm status "${BASE}-blue" --namespace "${NS}" &>/dev/null; then
+            ACTIVE_SLOT="blue"
+            INACTIVE_SLOT="green"
+          else
+            ACTIVE_SLOT="green"
+            INACTIVE_SLOT="blue"
+          fi
+          echo "Active slot: ${ACTIVE_SLOT} | Deploying to: ${INACTIVE_SLOT}"
+
+          # Deploy to inactive slot
+          helm upgrade --install "${BASE}-${INACTIVE_SLOT}" ./helm \
+            --namespace "${NS}" \
+            --create-namespace \
+            --set "image.repository=${IMAGE}" \
+            --set "image.tag=${TAG}" \
+            --set "slot=${INACTIVE_SLOT}" \
+            --set "active=false" \
+            --atomic \
+            --timeout="${{ inputs.health-check-timeout }}s" \
+            --wait
+
+          echo "Inactive slot '${INACTIVE_SLOT}' is healthy. Swapping service..."
+
+          # Patch service selector to point to new slot
+          kubectl patch service "${BASE}" \
+            --namespace "${NS}" \
+            --patch '{"spec":{"selector":{"slot":"'"${INACTIVE_SLOT}"'"}}}' \
+            --type=merge
+
+          echo "Service now routes to '${INACTIVE_SLOT}'. Removing old '${ACTIVE_SLOT}' release..."
+          helm uninstall "${BASE}-${ACTIVE_SLOT}" --namespace "${NS}" --wait || true
+
+          echo "Blue-green deploy complete. Active slot: ${INACTIVE_SLOT}"
+
+      # ── Canary via Argo Rollouts or weighted services ─────────────────────
+      - name: Helm canary deploy
+        if: inputs.deploy-strategy == 'canary'
+        shell: bash
+        env:
+          CANARY_WEIGHT: ${{ needs.pre-deploy-checks.outputs.canary-weight }}
+        run: |
+          set -euo pipefail
+
+          NS="${{ inputs.k8s-namespace }}"
+          RELEASE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          IMAGE="${{ inputs.docker-image }}"
+          TAG="${{ inputs.docker-tag }}"
+          STABLE_WEIGHT=$((100 - CANARY_WEIGHT))
+
+          # Check if Argo Rollouts CRD is available
+          if kubectl api-resources --api-group=argoproj.io 2>/dev/null | grep -q "Rollout"; then
+            echo "Argo Rollouts detected — using native canary strategy."
+            kubectl argo rollouts set image "${RELEASE}" \
+              "app=${IMAGE}:${TAG}" \
+              --namespace "${NS}"
+            kubectl argo rollouts status "${RELEASE}" \
+              --namespace "${NS}" \
+              --timeout="${{ inputs.health-check-timeout }}s"
+          else
+            echo "Argo Rollouts not found — using Helm weighted canary."
+            helm upgrade --install "${RELEASE}-canary" ./helm \
+              --namespace "${NS}" \
+              --set "image.repository=${IMAGE}" \
+              --set "image.tag=${TAG}" \
+              --set "canary.enabled=true" \
+              --set "canary.weight=${CANARY_WEIGHT}" \
+              --set "stable.weight=${STABLE_WEIGHT}" \
+              --atomic \
+              --timeout="${{ inputs.health-check-timeout }}s" \
+              --wait
+          fi
+
+          echo "Canary deploy complete at ${CANARY_WEIGHT}% traffic."
+
+      - name: Finalize Kubernetes deploy status
+        id: finalize
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${{ job.status }}" == "success" ]]; then
+            echo "deploy-status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy-status=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 6 — Post-deploy checks (health, smoke tests, performance baseline)
+  # ───────────────────────────────────────────────────────────────────────────
+  post-deploy-checks:
+    name: Post-Deploy Checks
+    needs:
+      - pre-deploy-checks
+      - deploy-aws
+      - deploy-azure
+      - deploy-gcp
+      - deploy-kubernetes
+    if: |
+      always() &&
+      needs.pre-deploy-checks.outputs.validated == 'true' &&
+      (
+        ( inputs.cloud-provider == 'aws'        && needs.deploy-aws.outputs.deploy-status        == 'success' ) ||
+        ( inputs.cloud-provider == 'azure'      && needs.deploy-azure.outputs.deploy-status      == 'success' ) ||
+        ( inputs.cloud-provider == 'gcp'        && needs.deploy-gcp.outputs.deploy-status        == 'success' ) ||
+        ( inputs.cloud-provider == 'kubernetes' && needs.deploy-kubernetes.outputs.deploy-status == 'success' )
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      health-status: ${{ steps.health.outputs.health-status }}
+      smoke-status: ${{ steps.smoke.outputs.smoke-status }}
+      perf-status: ${{ steps.perf.outputs.perf-status }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+          allowed-endpoints: >
+            api.github.com:443
+            ${{ inputs.health-check-url != '' && inputs.health-check-url || '' }}
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ── Readiness wait ────────────────────────────────────────────────────
+      - name: Wait for service readiness
+        if: inputs.health-check-url != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="${{ inputs.health-check-url }}"
+          TIMEOUT="${{ inputs.health-check-timeout }}"
+          INTERVAL=10
+          ELAPSED=0
+
+          echo "Waiting for service to be ready at ${URL} (timeout: ${TIMEOUT}s)..."
+
+          while [[ ${ELAPSED} -lt ${TIMEOUT} ]]; do
+            HTTP_STATUS=$(curl --silent --max-time 10 \
+              --write-out "%{http_code}" --output /dev/null "${URL}") || true
+
+            if [[ "${HTTP_STATUS}" =~ ^(200|201|204)$ ]]; then
+              echo "Service is ready (HTTP ${HTTP_STATUS}) after ${ELAPSED}s."
+              exit 0
+            fi
+
+            echo "  [${ELAPSED}s] HTTP ${HTTP_STATUS} — retrying in ${INTERVAL}s..."
+            sleep "${INTERVAL}"
+            ELAPSED=$((ELAPSED + INTERVAL))
+          done
+
+          echo "::error::Service readiness timeout after ${TIMEOUT}s. Last HTTP status: ${HTTP_STATUS}"
+          exit 1
+
+      # ── Health check ──────────────────────────────────────────────────────
+      - name: Health check
+        id: health
+        if: inputs.health-check-url != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="${{ inputs.health-check-url }}"
+
+          echo "Running health check against ${URL}..."
+
+          RESPONSE=$(curl --silent --max-time 15 --fail \
+            --write-out "\n%{http_code} %{time_total}" \
+            "${URL}") || {
+            echo "::error::Health check failed for ${URL}"
+            echo "health-status=failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          }
+
+          HTTP_CODE=$(echo "${RESPONSE}" | tail -1 | awk '{print $1}')
+          RESPONSE_TIME=$(echo "${RESPONSE}" | tail -1 | awk '{print $2}')
+          BODY=$(echo "${RESPONSE}" | head -n -1)
+
+          echo "HTTP status: ${HTTP_CODE}"
+          echo "Response time: ${RESPONSE_TIME}s"
+          echo "Response body (first 500 chars): ${BODY:0:500}"
+
+          if [[ "${HTTP_CODE}" =~ ^(200|201|204)$ ]]; then
+            echo "health-status=passed" >> "$GITHUB_OUTPUT"
+            echo "Health check passed."
+          else
+            echo "::error::Health check returned HTTP ${HTTP_CODE}"
+            echo "health-status=failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Health check skipped (no URL)
+        id: health-skip
+        if: inputs.health-check-url == ''
+        shell: bash
+        run: |
+          echo "health-status=skipped" >> "$GITHUB_OUTPUT"
+          echo "No health-check-url provided. Health check skipped."
+
+      # ── Smoke tests ───────────────────────────────────────────────────────
+      - name: Smoke tests
+        id: smoke
+        if: inputs.health-check-url != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_URL="${{ inputs.health-check-url }}"
+          FAILURES=0
+
+          run_smoke_test() {
+            local DESC="$1"
+            local URL="$2"
+            local EXPECTED_STATUS="${3:-200}"
+
+            HTTP_STATUS=$(curl --silent --max-time 15 \
+              --write-out "%{http_code}" --output /dev/null "${URL}") || true
+
+            if [[ "${HTTP_STATUS}" == "${EXPECTED_STATUS}" ]]; then
+              echo "  PASS [${EXPECTED_STATUS}] ${DESC}"
+            else
+              echo "  FAIL [expected ${EXPECTED_STATUS}, got ${HTTP_STATUS}] ${DESC}"
+              FAILURES=$((FAILURES + 1))
+            fi
+          }
+
+          echo "Running smoke test suite against ${BASE_URL}..."
+          run_smoke_test "Root endpoint" "${BASE_URL}/" "200"
+          run_smoke_test "Health endpoint" "${BASE_URL}/health" "200"
+          run_smoke_test "Readiness probe" "${BASE_URL}/ready" "200"
+          run_smoke_test "Metrics endpoint" "${BASE_URL}/metrics" "200"
+          run_smoke_test "Non-existent route returns 404" "${BASE_URL}/this-should-not-exist-9x8z" "404"
+
+          if [[ ${FAILURES} -gt 0 ]]; then
+            echo "::error::${FAILURES} smoke test(s) failed."
+            echo "smoke-status=failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          echo "smoke-status=passed" >> "$GITHUB_OUTPUT"
+          echo "All smoke tests passed."
+
+      - name: Smoke tests skipped (no URL)
+        id: smoke-skip
+        if: inputs.health-check-url == ''
+        shell: bash
+        run: |
+          echo "smoke-status=skipped" >> "$GITHUB_OUTPUT"
+
+      # ── Performance baseline ─────────────────────────────────────────────
+      - name: Performance baseline check
+        id: perf
+        if: inputs.health-check-url != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="${{ inputs.health-check-url }}"
+
+          echo "Running performance baseline (10 requests)..."
+
+          TOTAL_TIME=0
+          MAX_TIME=0
+          FAILURES=0
+
+          for i in $(seq 1 10); do
+            RESPONSE_TIME=$(curl --silent --max-time 10 \
+              --write-out "%{time_total}" --output /dev/null "${URL}") || {
+              FAILURES=$((FAILURES + 1))
+              continue
+            }
+
+            # Convert to milliseconds (integer arithmetic via awk)
+            MS=$(awk "BEGIN {printf \"%d\", ${RESPONSE_TIME} * 1000}")
+            TOTAL_TIME=$((TOTAL_TIME + MS))
+            if [[ ${MS} -gt ${MAX_TIME} ]]; then
+              MAX_TIME=${MS}
+            fi
+            echo "  Request ${i}: ${MS}ms"
+          done
+
+          SUCCESSFUL=$((10 - FAILURES))
+          if [[ ${SUCCESSFUL} -gt 0 ]]; then
+            AVG_MS=$((TOTAL_TIME / SUCCESSFUL))
+          else
+            AVG_MS=99999
+          fi
+
+          echo "Performance baseline:"
+          echo "  Successful requests: ${SUCCESSFUL}/10"
+          echo "  Average response time: ${AVG_MS}ms"
+          echo "  Max response time: ${MAX_TIME}ms"
+
+          # Baseline thresholds (configurable via env or hardcoded per environment)
+          case "${{ inputs.environment }}" in
+            production) THRESHOLD_MS=2000 ;;
+            staging)    THRESHOLD_MS=3000 ;;
+            dev)        THRESHOLD_MS=5000 ;;
+          esac
+
+          if [[ ${FAILURES} -ge 3 ]]; then
+            echo "::error::Too many perf-baseline failures: ${FAILURES}/10"
+            echo "perf-status=failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          elif [[ ${AVG_MS} -gt ${THRESHOLD_MS} ]]; then
+            echo "::warning::Average response time ${AVG_MS}ms exceeds threshold ${THRESHOLD_MS}ms"
+            echo "perf-status=degraded" >> "$GITHUB_OUTPUT"
+          else
+            echo "perf-status=passed" >> "$GITHUB_OUTPUT"
+            echo "Performance baseline within thresholds."
+          fi
+
+      - name: Perf baseline skipped (no URL)
+        id: perf-skip
+        if: inputs.health-check-url == ''
+        shell: bash
+        run: |
+          echo "perf-status=skipped" >> "$GITHUB_OUTPUT"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 7 — Rollback
+  # ───────────────────────────────────────────────────────────────────────────
+  rollback:
+    name: Rollback
+    needs:
+      - pre-deploy-checks
+      - deploy-aws
+      - deploy-azure
+      - deploy-gcp
+      - deploy-kubernetes
+      - post-deploy-checks
+    if: |
+      always() &&
+      inputs.rollback-on-failure == true &&
+      needs.pre-deploy-checks.outputs.validated == 'true' &&
+      (
+        needs.post-deploy-checks.result == 'failure' ||
+        (
+          ( inputs.cloud-provider == 'aws'        && needs.deploy-aws.result        == 'failure' ) ||
+          ( inputs.cloud-provider == 'azure'      && needs.deploy-azure.result      == 'failure' ) ||
+          ( inputs.cloud-provider == 'gcp'        && needs.deploy-gcp.result        == 'failure' ) ||
+          ( inputs.cloud-provider == 'kubernetes' && needs.deploy-kubernetes.result == 'failure' )
+        )
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    outputs:
+      rollback-status: ${{ steps.outcome.outputs.rollback-status }}
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+          allowed-endpoints: >
+            api.github.com:443
+            *.amazonaws.com:443
+            login.microsoftonline.com:443
+            management.azure.com:443
+            oauth2.googleapis.com:443
+            run.googleapis.com:443
+            container.googleapis.com:443
+            iam.googleapis.com:443
+            sts.googleapis.com:443
+            sts.amazonaws.com:443
+            get.helm.sh:443
+            objects.githubusercontent.com:443
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Rollback — AWS ECS
+        if: inputs.cloud-provider == 'aws'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region }}
+          role-session-name: github-rollback-${{ inputs.environment }}-${{ github.run_id }}
+
+      - name: Execute AWS rollback
+        if: inputs.cloud-provider == 'aws'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CLUSTER="${{ inputs.environment }}-cluster"
+          SERVICE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          PREV_TASK_DEF="${{ needs.deploy-aws.outputs.previous-task-def }}"
+
+          if [[ -z "${PREV_TASK_DEF}" || "${PREV_TASK_DEF}" == "none" ]]; then
+            echo "::warning::No previous task definition recorded. Attempting ECS force rollback..."
+            aws ecs update-service \
+              --cluster "${CLUSTER}" \
+              --service "${SERVICE}" \
+              --force-new-deployment \
+              --output none
+          else
+            echo "Rolling back ECS service to: ${PREV_TASK_DEF}"
+            aws ecs update-service \
+              --cluster "${CLUSTER}" \
+              --service "${SERVICE}" \
+              --task-definition "${PREV_TASK_DEF}" \
+              --output none
+            aws ecs wait services-stable \
+              --cluster "${CLUSTER}" \
+              --services "${SERVICE}"
+          fi
+          echo "AWS ECS rollback complete."
+
+      - name: Azure login for rollback
+        if: inputs.cloud-provider == 'azure'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Execute Azure rollback
+        if: inputs.cloud-provider == 'azure'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_NAME="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          RG="${{ inputs.azure-resource-group }}"
+
+          echo "Listing ACA revisions for rollback selection..."
+          REVISIONS=$(az containerapp revision list \
+            --name "${APP_NAME}" \
+            --resource-group "${RG}" \
+            --query "sort_by([].{name:name,created:properties.createdTime,active:properties.active}, &created)" \
+            --output json)
+
+          # Activate previous revision and route all traffic to it
+          PREV_REVISION=$(echo "${REVISIONS}" | jq -r '.[-2].name // empty')
+
+          if [[ -z "${PREV_REVISION}" ]]; then
+            echo "::error::No previous revision found for rollback."
+            exit 1
+          fi
+
+          echo "Activating previous revision: ${PREV_REVISION}"
+          az containerapp revision activate \
+            --revision "${PREV_REVISION}" \
+            --resource-group "${RG}" \
+            --output none
+
+          az containerapp ingress traffic set \
+            --name "${APP_NAME}" \
+            --resource-group "${RG}" \
+            --revision-weight "${PREV_REVISION}=100" \
+            --output none
+
+          echo "Azure ACA rollback complete. Active revision: ${PREV_REVISION}"
+
+      - name: GCP auth for rollback
+        if: inputs.cloud-provider == 'gcp'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Execute GCP rollback
+        if: inputs.cloud-provider == 'gcp'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SERVICE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          REGION="${{ inputs.aws-region != '' && inputs.aws-region || 'us-central1' }}"
+          PROJECT="${{ inputs.gcp-project }}"
+
+          echo "Listing Cloud Run revisions for rollback..."
+          PREV_REVISION=$(gcloud run revisions list \
+            --service="${SERVICE}" \
+            --region="${REGION}" \
+            --project="${PROJECT}" \
+            --format="value(name)" \
+            --sort-by="~creationTimestamp" \
+            --limit=5 | awk 'NR==2 {print}')
+
+          if [[ -z "${PREV_REVISION}" ]]; then
+            echo "::error::No previous Cloud Run revision found for rollback."
+            exit 1
+          fi
+
+          echo "Rolling back to revision: ${PREV_REVISION}"
+          gcloud run services update-traffic "${SERVICE}" \
+            --region="${REGION}" \
+            --project="${PROJECT}" \
+            --to-revisions="${PREV_REVISION}=100" \
+            --quiet
+
+          echo "GCP Cloud Run rollback complete. Active revision: ${PREV_REVISION}"
+
+      - name: Configure kubeconfig for rollback
+        if: inputs.cloud-provider == 'kubernetes'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.kube"
+          echo "${{ secrets.KUBECONFIG_B64 }}" | base64 --decode > "${HOME}/.kube/config"
+          chmod 600 "${HOME}/.kube/config"
+
+      - name: Install Helm for rollback
+        if: inputs.cloud-provider == 'kubernetes'
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.17.0
+
+      - name: Execute Kubernetes rollback
+        if: inputs.cloud-provider == 'kubernetes'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE="${{ inputs.k8s-cluster != '' && inputs.k8s-cluster || 'app' }}"
+          NS="${{ inputs.k8s-namespace }}"
+
+          echo "Rolling back Helm release '${RELEASE}' in namespace '${NS}'..."
+          helm rollback "${RELEASE}" 0 \
+            --namespace "${NS}" \
+            --wait \
+            --timeout="${{ inputs.health-check-timeout }}s"
+
+          echo "Kubernetes Helm rollback complete:"
+          helm history "${RELEASE}" --namespace "${NS}" --max 5
+
+      - name: Rollback outcome
+        id: outcome
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${{ job.status }}" == "success" ]]; then
+            echo "rollback-status=success" >> "$GITHUB_OUTPUT"
+            echo "Rollback completed successfully."
+          else
+            echo "rollback-status=failed" >> "$GITHUB_OUTPUT"
+            echo "::error::Rollback failed. Manual intervention required."
+          fi
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 8 — Notify (Slack / Teams / Discord)
+  # ───────────────────────────────────────────────────────────────────────────
+  notify:
+    name: Notify
+    needs:
+      - pre-deploy-checks
+      - deploy-aws
+      - deploy-azure
+      - deploy-gcp
+      - deploy-kubernetes
+      - post-deploy-checks
+      - rollback
+    if: |
+      always() &&
+      needs.pre-deploy-checks.outputs.validated == 'true' &&
+      (
+        inputs.slack-webhook-url != '' ||
+        secrets.SLACK_WEBHOOK_URL != ''
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+          disable-sudo: true
+          allowed-endpoints: >
+            api.github.com:443
+            hooks.slack.com:443
+            slack.com:443
+
+      # ── Compute aggregate status ──────────────────────────────────────────
+      - name: Determine overall deploy status
+        id: status
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROVIDER="${{ inputs.cloud-provider }}"
+          AWS_STATUS="${{ needs.deploy-aws.result }}"
+          AZURE_STATUS="${{ needs.deploy-azure.result }}"
+          GCP_STATUS="${{ needs.deploy-gcp.result }}"
+          K8S_STATUS="${{ needs.deploy-kubernetes.result }}"
+          POST_STATUS="${{ needs.post-deploy-checks.result }}"
+          ROLLBACK_STATUS="${{ needs.rollback.result }}"
+
+          # Determine active provider result
+          case "${PROVIDER}" in
+            aws)        DEPLOY_RESULT="${AWS_STATUS}" ;;
+            azure)      DEPLOY_RESULT="${AZURE_STATUS}" ;;
+            gcp)        DEPLOY_RESULT="${GCP_STATUS}" ;;
+            kubernetes) DEPLOY_RESULT="${K8S_STATUS}" ;;
+          esac
+
+          # Aggregate overall status
+          if [[ "${DEPLOY_RESULT}" == "success" && \
+                ( "${POST_STATUS}" == "success" || "${POST_STATUS}" == "skipped" ) ]]; then
+            OVERALL="success"
+            EMOJI=":white_check_mark:"
+            COLOR="#36a64f"
+          elif [[ "${ROLLBACK_STATUS}" == "success" ]]; then
+            OVERALL="rolled-back"
+            EMOJI=":rewind:"
+            COLOR="#ffa500"
+          else
+            OVERALL="failed"
+            EMOJI=":x:"
+            COLOR="#cc0000"
+          fi
+
+          echo "overall=${OVERALL}" >> "$GITHUB_OUTPUT"
+          echo "emoji=${EMOJI}" >> "$GITHUB_OUTPUT"
+          echo "color=${COLOR}" >> "$GITHUB_OUTPUT"
+          echo "Overall deployment status: ${OVERALL}"
+
+      # ── Slack notification ────────────────────────────────────────────────
+      - name: Send Slack notification
+        shell: bash
+        env:
+          WEBHOOK_URL: ${{ inputs.slack-webhook-url != '' && inputs.slack-webhook-url || secrets.SLACK_WEBHOOK_URL }}
+          OVERALL: ${{ steps.status.outputs.overall }}
+          EMOJI: ${{ steps.status.outputs.emoji }}
+          COLOR: ${{ steps.status.outputs.color }}
+          ENV: ${{ inputs.environment }}
+          PROVIDER: ${{ inputs.cloud-provider }}
+          STRATEGY: ${{ inputs.deploy-strategy }}
+          IMAGE: ${{ inputs.docker-image }}
+          TAG: ${{ inputs.docker-tag }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+          COMMIT_SHA: ${{ github.sha }}
+          REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          STATUS_TEXT=""
+          case "${OVERALL}" in
+            success)     STATUS_TEXT="Deployment *succeeded* ${EMOJI}" ;;
+            rolled-back) STATUS_TEXT="Deployment *rolled back* ${EMOJI}" ;;
+            failed)      STATUS_TEXT="Deployment *FAILED* ${EMOJI}" ;;
+          esac
+
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          RUN_URL="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+          COMMIT_URL="${SERVER_URL}/${REPO}/commit/${COMMIT_SHA}"
+
+          PAYLOAD=$(jq -n \
+            --arg status_text "${STATUS_TEXT}" \
+            --arg color "${COLOR}" \
+            --arg env "${ENV}" \
+            --arg provider "${PROVIDER}" \
+            --arg strategy "${STRATEGY}" \
+            --arg image "${IMAGE}:${TAG}" \
+            --arg actor "${ACTOR}" \
+            --arg ref "${REF}" \
+            --arg short_sha "${SHORT_SHA}" \
+            --arg run_url "${RUN_URL}" \
+            --arg commit_url "${COMMIT_URL}" \
+            '{
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": $status_text
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": ("*Environment:*\n" + $env) },
+                    { "type": "mrkdwn", "text": ("*Provider:*\n" + $provider) },
+                    { "type": "mrkdwn", "text": ("*Strategy:*\n" + $strategy) },
+                    { "type": "mrkdwn", "text": ("*Image:*\n`" + $image + "`") },
+                    { "type": "mrkdwn", "text": ("*Branch/Tag:*\n`" + $ref + "`") },
+                    { "type": "mrkdwn", "text": ("*Commit:*\n<" + $commit_url + "|" + $short_sha + ">") },
+                    { "type": "mrkdwn", "text": ("*Triggered by:*\n@" + $actor) },
+                    { "type": "mrkdwn", "text": ("*Workflow run:*\n<" + $run_url + "|View run>") }
+                  ]
+                }
+              ],
+              "attachments": [
+                {
+                  "color": $color,
+                  "fallback": $status_text
+                }
+              ]
+            }')
+
+          HTTP_STATUS=$(curl --silent --max-time 10 \
+            --write-out "%{http_code}" --output /dev/null \
+            -X POST \
+            -H "Content-Type: application/json" \
+            --data "${PAYLOAD}" \
+            "${WEBHOOK_URL}")
+
+          if [[ "${HTTP_STATUS}" == "200" ]]; then
+            echo "Slack notification sent successfully."
+          else
+            echo "::warning::Slack notification returned HTTP ${HTTP_STATUS}. Non-fatal."
+          fi
