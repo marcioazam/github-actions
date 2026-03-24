@@ -1,94 +1,119 @@
+# ============================================================
+# On Release Tag — Full pipeline: CI → Security → Release → Deploy
+# Triggered on v* tags pushed to main
+# ============================================================
 name: On Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: false # Never cancel a release in progress
 
 permissions:
   contents: read
 
 jobs:
+  # ── Gate 1: CI must pass ───────────────────────────────────
   ci:
     name: CI Pipeline
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
-      checks: write
+      security-events: write
+      actions: read
     with:
-      node-version: "20"
-      run-lint: true
-      run-tests: true
-      upload-coverage: false
-      environment: production
-    secrets:
-      codecov-token: ${{ secrets.CODECOV_TOKEN }}
+      node-version: "22"
+      enable-lint: true
+      enable-test: true
+      enable-build: true
+      enable-security-scan: true
+    secrets: inherit
 
+  # ── Gate 2: Security must pass ─────────────────────────────
   security:
     name: Security Scan
-    uses: ./.github/workflows/security.yml
     needs: ci
+    uses: ./.github/workflows/security.yml
     permissions:
       contents: read
       security-events: write
       actions: read
+      pull-requests: write
+      id-token: write
+      attestations: write
     with:
-      severity-threshold: MEDIUM
-      fail-on-findings: true
-      scan-dependencies: true
-      scan-code: true
-    secrets:
-      snyk-token: ${{ secrets.SNYK_TOKEN }}
+      enable-codeql: true
+      enable-dependency-review: false # Not applicable on tag push
+      enable-secret-scan: true
+      enable-sbom: true
+      enable-slsa: true
+      enable-license-check: true
+      codeql-languages: "javascript,typescript"
+      severity-threshold: "medium" # Stricter for releases
+    secrets: inherit
 
+  # ── Release: version, changelog, publish ───────────────────
   release:
     name: Create Release
-    uses: ./.github/workflows/release.yml
     needs: [ci, security]
+    uses: ./.github/workflows/release.yml
     permissions:
       contents: write
       packages: write
       id-token: write
+      attestations: write
     with:
-      tag: ${{ github.ref_name }}
-      generate-sbom: true
-      sign-artifacts: true
-    secrets:
-      npm-token: ${{ secrets.NPM_TOKEN }}
-      docker-username: ${{ secrets.DOCKER_USERNAME }}
-      docker-password: ${{ secrets.DOCKER_PASSWORD }}
+      release-type: "auto"
+      enable-changelog: true
+      enable-github-release: true
+      enable-npm-publish: false # Set true if publishing to npm
+      enable-pypi-publish: false # Set true if publishing to PyPI
+      enable-docker-publish: false # Set true if publishing Docker images
+      enable-attestation: true
+    secrets: inherit
 
+  # ── Deploy to Staging ──────────────────────────────────────
   deploy-staging:
-    name: Deploy to Staging
-    uses: ./.github/workflows/deploy.yml
+    name: Deploy Staging
     needs: release
+    uses: ./.github/workflows/deploy.yml
     permissions:
       contents: read
       id-token: write
       deployments: write
+      actions: read
     with:
       environment: staging
-      tag: ${{ github.ref_name }}
-      dry-run: false
-    secrets:
-      deploy-token: ${{ secrets.STAGING_DEPLOY_TOKEN }}
-      kubeconfig: ${{ secrets.STAGING_KUBECONFIG }}
+      cloud-provider: "kubernetes" # Change to: aws | azure | gcp | kubernetes
+      deploy-strategy: "rolling"
+      docker-image: "" # Set to your image name
+      docker-tag: ${{ github.ref_name }}
+      k8s-namespace: "staging"
+      health-check-url: "" # Set to your staging health endpoint
+      rollback-on-failure: true
+    secrets: inherit
 
+  # ── Deploy to Production (after staging succeeds) ──────────
   deploy-production:
-    name: Deploy to Production
-    uses: ./.github/workflows/deploy.yml
+    name: Deploy Production
     needs: deploy-staging
+    uses: ./.github/workflows/deploy.yml
     permissions:
       contents: read
       id-token: write
       deployments: write
+      actions: read
     with:
       environment: production
-      tag: ${{ github.ref_name }}
-      dry-run: false
-    secrets:
-      deploy-token: ${{ secrets.PRODUCTION_DEPLOY_TOKEN }}
-      kubeconfig: ${{ secrets.PRODUCTION_KUBECONFIG }}
+      cloud-provider: "kubernetes" # Change to: aws | azure | gcp | kubernetes
+      deploy-strategy: "rolling"
+      docker-image: "" # Set to your image name
+      docker-tag: ${{ github.ref_name }}
+      k8s-namespace: "production"
+      health-check-url: "" # Set to your production health endpoint
+      rollback-on-failure: true
+      require-approval: true
+    secrets: inherit

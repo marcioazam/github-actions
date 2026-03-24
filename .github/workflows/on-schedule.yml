@@ -36,12 +36,15 @@ jobs:
       security-events: write
       actions: read
     with:
-      severity-threshold: LOW
-      fail-on-findings: false
-      scan-dependencies: true
-      scan-code: true
-    secrets:
-      snyk-token: ${{ secrets.SNYK_TOKEN }}
+      enable-codeql: true
+      enable-dependency-review: false
+      enable-secret-scan: true
+      enable-sbom: true
+      enable-slsa: false
+      enable-license-check: true
+      codeql-languages: "javascript,typescript"
+      severity-threshold: "low"
+    secrets: inherit
 
   stale-issues:
     name: Stale Issue Cleanup

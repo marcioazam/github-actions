@@ -1,12 +1,13 @@
+# ============================================================
+# On Push / PR — Calls reusable CI + Security workflows
+# Generic template: adjust inputs to match your project
+# ============================================================
 name: On Push
 
 on:
   push:
-    branches:
-      - main
-      - develop
-    tags-ignore:
-      - "**"
+    branches: [main, develop]
+    tags-ignore: ["**"]
     paths-ignore:
       - "docs/**"
       - "*.md"
@@ -14,9 +15,7 @@ on:
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/PULL_REQUEST_TEMPLATE/**"
   pull_request:
-    branches:
-      - main
-      - develop
+    branches: [main, develop]
     paths-ignore:
       - "docs/**"
       - "*.md"
@@ -32,34 +31,43 @@ permissions:
   contents: read
 
 jobs:
+  # ── CI Pipeline ────────────────────────────────────────────
   ci:
     name: CI Pipeline
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
-      checks: write
-      pull-requests: read
+      security-events: write
+      actions: read
     with:
-      node-version: "20"
-      run-lint: true
-      run-tests: true
-      upload-coverage: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
-    secrets:
-      codecov-token: ${{ secrets.CODECOV_TOKEN }}
+      # Uncomment the languages your project uses:
+      node-version: "22"
+      # python-version: "3.12"
+      # go-version: "1.22"
+      # java-version: "21"
+      enable-lint: true
+      enable-test: true
+      enable-build: true
+      enable-security-scan: true
+    secrets: inherit
 
+  # ── Security Scans ─────────────────────────────────────────
   security:
     name: Security Scan
-    uses: ./.github/workflows/security.yml
     needs: ci
+    uses: ./.github/workflows/security.yml
     permissions:
       contents: read
       security-events: write
       actions: read
+      pull-requests: write
     with:
-      severity-threshold: HIGH
-      fail-on-findings: ${{ github.ref == 'refs/heads/main' }}
-      scan-dependencies: true
-      scan-code: true
-    secrets:
-      snyk-token: ${{ secrets.SNYK_TOKEN }}
+      enable-codeql: true
+      enable-dependency-review: true
+      enable-secret-scan: true
+      enable-sbom: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      enable-slsa: false
+      enable-license-check: true
+      codeql-languages: "javascript,typescript"
+      severity-threshold: "high"
+    secrets: inherit
