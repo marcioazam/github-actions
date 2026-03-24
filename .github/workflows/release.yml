@@ -698,7 +698,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to Docker Hub
-        if: secrets.DOCKER_USERNAME != '' && secrets.DOCKER_PASSWORD != ''
+        if: inputs.docker-registry != ''
         uses: docker/login-action@v3
         with:
           registry: ${{ inputs.docker-registry }}
@@ -790,7 +790,7 @@ jobs:
       (needs.sign-artifacts.result == 'success' || needs.sign-artifacts.result == 'skipped')
 
     outputs:
-      release-url: ${{ steps.create-release.outputs.html_url }}
+      release-url: ${{ steps.create-release.outputs.url }}
 
     steps:
       - name: Harden runner

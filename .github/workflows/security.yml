@@ -75,9 +75,6 @@ on:
         type: boolean
         default: false
         required: false
-    secrets:
-      inherit: true
-
 # Minimal top-level permissions — each job overrides to its own minimum
 permissions: {}
 

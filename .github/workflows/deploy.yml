@@ -1637,10 +1637,7 @@ jobs:
     if: |
       always() &&
       needs.pre-deploy-checks.outputs.validated == 'true' &&
-      (
-        inputs.slack-webhook-url != '' ||
-        secrets.SLACK_WEBHOOK_URL != ''
-      )
+      inputs.slack-webhook-url != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
 
@@ -1703,7 +1700,7 @@ jobs:
       - name: Send Slack notification
         shell: bash
         env:
-          WEBHOOK_URL: ${{ inputs.slack-webhook-url != '' && inputs.slack-webhook-url || secrets.SLACK_WEBHOOK_URL }}
+          WEBHOOK_URL: ${{ inputs.slack-webhook-url }}
           OVERALL: ${{ steps.status.outputs.overall }}
           EMOJI: ${{ steps.status.outputs.emoji }}
           COLOR: ${{ steps.status.outputs.color }}

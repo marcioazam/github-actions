@@ -66,9 +66,6 @@ on:
         type: string
         default: ""
 
-    secrets:
-      inherit: true # All caller secrets are forwarded automatically.
-
 # ── Concurrency: cancel superseded runs on the same ref ──────
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
