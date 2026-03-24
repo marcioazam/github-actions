@@ -427,7 +427,7 @@ jobs:
           fi
 
       - name: Upload attestation bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: slsa-attestation-${{ github.sha }}
           path: ${{ steps.attest.outputs.bundle-path }}
@@ -530,7 +530,7 @@ jobs:
           category: "trivy-container"
 
       - name: Upload Trivy SARIF as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always() && steps.trivy-vuln.outcome != 'skipped'
         with:
           name: trivy-sarif-${{ github.sha }}
@@ -644,7 +644,7 @@ jobs:
         continue-on-error: true
 
       - name: Upload license report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: license-report-${{ github.sha }}
@@ -735,7 +735,7 @@ jobs:
           category: "openssf-scorecard"
 
       - name: Upload Scorecard results artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always() && steps.scorecard.outcome != 'skipped'
         with:
           name: scorecard-results-${{ github.sha }}

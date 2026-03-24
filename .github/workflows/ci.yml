@@ -426,7 +426,7 @@ jobs:
       # ── Test results artifact ─────────────────────────────
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-${{ matrix.os }}-${{ matrix.lang-version }}
           path: ${{ inputs.working-directory }}/test-results/
@@ -639,7 +639,7 @@ jobs:
           cp sbom.spdx.json sbom.cyclonedx.json _upload/ 2>/dev/null || true
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.artifact-name }}
           path: ${{ inputs.working-directory }}/_upload/
@@ -648,7 +648,7 @@ jobs:
           compression-level: 9
 
       - name: Upload SBOM artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sbom-${{ inputs.artifact-name }}
           path: |
